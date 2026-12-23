@@ -581,8 +581,9 @@ struct StableIDTests {
             != StableID.stableID(prefix: "ps", components: [""]))
         #expect(StableID.stableID(prefix: "ps", components: ["a", ""])
             != StableID.stableID(prefix: "ps", components: ["a"]))
+        // Components are length-prefixed, so they never alias the raw value.
         #expect(StableID.stableID(prefix: "ps", components: ["only"])
-            == StableID.stableID(prefix: "ps", value: "only"))
+            != StableID.stableID(prefix: "ps", value: "only"))
     }
 }
 
