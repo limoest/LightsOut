@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import AVKit
+import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -19,6 +20,21 @@ struct PlayerOverlayView: View {
     @AppStorage("player.muted") private var storedMuted: Int = -1
     @AppStorage("player.danmakuEnabled") private var storedDanmakuEnabled: Int = -1
     @AppStorage("player.subtitleEnabled") private var storedSubtitleEnabled: Int = -1
+    /// Last manually chosen quality/line label; preferred again next time a
+    /// resolution with the same label is offered.
+    @AppStorage("player.preferredResolutionLabel") private var storedResolutionLabel: String = ""
+
+    // System integration (PiP / Now Playing / media keys)
+    @State private var pipController = PlayerPiPController()
+    @State private var nowPlaying = NowPlayingController()
+    @State private var playerLayer: AVPlayerLayer?
+    @State private var isPiPActive: Bool = false
+    @State private var showShortcutHelp: Bool = false
+    @State private var scrollMonitor: Any?
+    @State private var fullScreenObservers: [NSObjectProtocol] = []
+    @State private var singleTapTask: Task<Void, Never>?
+    @State private var lastTapAt: Date = .distantPast
+    @State private var lastNowPlayingUpdateAt: Date = .distantPast
 
     @State private var player = AVPlayer()
     @State private var timeObserver: Any?
@@ -99,15 +115,19 @@ struct PlayerOverlayView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // Underlying video surface (no default AVKit chrome)
-            VideoSurfaceView(player: player)
+            // Underlying video surface (no default AVKit chrome).
+            // Single tap toggles the controls, double tap pauses/resumes.
+            // The single-tap action is delayed briefly so a double tap can
+            // cancel it; 0.28s keeps the controls feeling responsive.
+            VideoSurfaceView(player: player) { layer in
+                if playerLayer !== layer {
+                    playerLayer = layer
+                    pipController.prepare(playerLayer: layer)
+                }
+            }
                 .ignoresSafeArea()
                 .onTapGesture {
-                    togglePlayPause()
-                    revealControls()
-                }
-                .onTapGesture(count: 2) {
-                    toggleFullScreen()
+                    handleVideoTap()
                 }
 
             // Danmaku overlay (smooth 60/120fps interpolated rendering)
@@ -214,7 +234,18 @@ struct PlayerOverlayView: View {
                         .transition(.opacity.combined(with: .offset(y: 6)))
                 }
             }
+
+            // Shortcut cheat sheet (? key or the ? button in the bottom bar)
+            if showShortcutHelp {
+                Color.black.opacity(0.45)
+                    .ignoresSafeArea()
+                    .onTapGesture { showShortcutHelp = false }
+                    .transition(.opacity)
+                shortcutHelpCard
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            }
         }
+        .animation(.easeOut(duration: 0.2), value: showShortcutHelp)
         .environment(\.colorScheme, .dark)
         .animation(.easeInOut(duration: 0.2), value: showBuffering)
         .animation(.easeOut(duration: 0.22), value: playbackError)
@@ -252,7 +283,11 @@ struct PlayerOverlayView: View {
             return .handled
         }
         .onKeyPress(.escape) {
-            closePlayer()
+            if showShortcutHelp {
+                showShortcutHelp = false
+            } else {
+                closePlayer()
+            }
             return .handled
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "dD")) { _ in
@@ -289,6 +324,15 @@ struct PlayerOverlayView: View {
             stepSpeed(1)
             return .handled
         }
+        .onKeyPress(characters: CharacterSet(charactersIn: "pP")) { _ in
+            togglePictureInPicture()
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "?")) { _ in
+            showShortcutHelp.toggle()
+            revealControls()
+            return .handled
+        }
         .sheet(isPresented: $isDanmakuPanelOpen, onDismiss: { isPlayerFocused = true }) {
             danmakuSheet
         }
@@ -319,6 +363,18 @@ struct PlayerOverlayView: View {
             player.isMuted = isMuted
             danmakuQuery = session.item.title
             subtitleQuery = session.item.title
+            // Prefer the quality/line label chosen last time, if offered again.
+            if !storedResolutionLabel.isEmpty,
+               let preferred = session.resolutions.first(where: { $0.label == storedResolutionLabel }) {
+                session.selectedResolutionID = preferred.id
+            }
+            pipController.onActiveChange = { active in
+                isPiPActive = active
+                if !active { revealControls() }
+            }
+            setUpNowPlaying()
+            installScrollMonitor()
+            installFullScreenObservers()
             setupTimeObserver()
             loadCurrentResolution(startAt: session.resumeSeconds)
             revealControls()
@@ -630,6 +686,7 @@ struct PlayerOverlayView: View {
                         ForEach(session.resolutions) { res in
                             Button {
                                 session.selectedResolutionID = res.id
+                                storedResolutionLabel = res.label
                                 loadCurrentResolution(startAt: currentTime)
                             } label: {
                                 HStack {
@@ -695,6 +752,29 @@ struct PlayerOverlayView: View {
                 .fixedSize()
                 .help("播放倍速（[ 减速 / ] 加速）")
                 .accessibilityLabel("播放倍速")
+
+                if PlayerPiPController.isSupported {
+                    Button { togglePictureInPicture() } label: {
+                        Image(systemName: isPiPActive ? "pip.exit" : "pip.enter")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(isPiPActive ? LightsOutTheme.accentBright : .white.opacity(0.88))
+                    }
+                    .buttonStyle(.plain)
+                    .help(isPiPActive ? "退出画中画 (P)" : "画中画 (P)")
+                    .accessibilityLabel(isPiPActive ? "退出画中画" : "画中画")
+                }
+
+                Button {
+                    showShortcutHelp.toggle()
+                    revealControls()
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+                .buttonStyle(.plain)
+                .help("快捷键一览 (?)")
+                .accessibilityLabel("快捷键一览")
 
                 Button { toggleFullScreen() } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -1093,6 +1173,11 @@ struct PlayerOverlayView: View {
                     lastStatsSampleAt = .now
                     samplePlaybackStats(for: player.currentItem)
                 }
+                // Keep Control Centre / media keys in sync about once a second.
+                if Date().timeIntervalSince(lastNowPlayingUpdateAt) >= 1 {
+                    lastNowPlayingUpdateAt = .now
+                    updateNowPlaying()
+                }
                 guard !isSeeking else { return } 
                 let secs = time.seconds
                 guard secs.isFinite else { return }
@@ -1121,6 +1206,7 @@ struct PlayerOverlayView: View {
             isPlaying = true
         }
         showHUD(icon: isPlaying ? "play.fill" : "pause.fill")
+        updateNowPlaying()
         revealControls()
     }
 
@@ -1273,7 +1359,8 @@ struct PlayerOverlayView: View {
             let resume = store.resumePosition(for: session.item.id, episodeID: nextEpisode.id)
             session.episode = nextEpisode
             session.resolutions = newResolutions
-            session.selectedResolutionID = newResolutions.first?.id ?? "original"
+            session.selectedResolutionID = newResolutions.first(where: { $0.label == storedResolutionLabel })?.id
+                ?? newResolutions.first?.id ?? "original"
             failedResolutionIDs.removeAll()
             session.resumeSeconds = resume
             session.savedFileIDsToClean = newTempIDs
@@ -1374,17 +1461,19 @@ struct PlayerOverlayView: View {
 
     private func revealControls() {
         setCursorHidden(false)
+        setTrafficLightsHidden(false)
         withAnimation(.easeOut(duration: 0.16)) {
             controlsVisible = true
         }
         hideTask?.cancel()
         hideTask = Task {
             try? await Task.sleep(for: .seconds(3.2))
-            guard !Task.isCancelled, isPlaying, !isDanmakuPanelOpen, !isSubtitlePanelOpen else { return }
+            guard !Task.isCancelled, isPlaying, !isDanmakuPanelOpen, !isSubtitlePanelOpen, !showShortcutHelp else { return }
             withAnimation(.easeIn(duration: 0.25)) {
                 controlsVisible = false
             }
             setCursorHidden(true)
+            updateTrafficLightsForFullScreen()
         }
     }
 
@@ -1422,6 +1511,18 @@ struct PlayerOverlayView: View {
         loadGeneration += 1
         hudGeneration += 1
         setCursorHidden(false)
+        singleTapTask?.cancel()
+        pipController.stopIfActive()
+        nowPlaying.clear()
+        if let scrollMonitor {
+            NSEvent.removeMonitor(scrollMonitor)
+            self.scrollMonitor = nil
+        }
+        for observer in fullScreenObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        fullScreenObservers = []
+        setTrafficLightsHidden(false)
         hideTask?.cancel()
         statusObservation?.invalidate()
         statusObservation = nil
@@ -1434,6 +1535,190 @@ struct PlayerOverlayView: View {
             timeObserver = nil
         }
         player.pause()
+    }
+
+    // MARK: - Gestures, PiP, Now Playing, scroll volume
+
+    /// Single tap toggles controls (delayed so double tap can cancel it);
+    /// double tap pauses/resumes immediately.
+    private func handleVideoTap() {
+        let now = Date()
+        if now.timeIntervalSince(lastTapAt) < 0.32 {
+            singleTapTask?.cancel()
+            lastTapAt = .distantPast
+            togglePlayPause()
+            return
+        }
+        lastTapAt = now
+        singleTapTask?.cancel()
+        singleTapTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            if controlsVisible, isPlaying, !showShortcutHelp {
+                hideTask?.cancel()
+                withAnimation(.easeIn(duration: 0.25)) {
+                    controlsVisible = false
+                }
+                setCursorHidden(true)
+                updateTrafficLightsForFullScreen()
+            } else {
+                revealControls()
+            }
+        }
+    }
+
+    private func togglePictureInPicture() {
+        switch pipController.toggle(playerLayer: playerLayer) {
+        case .started, .stopped:
+            revealControls()
+        case .unsupported:
+            store.showToast("这台 Mac 不支持画中画", isError: true)
+        case .notReady:
+            store.showToast("等画面加载出来再开画中画", isError: true)
+        }
+    }
+
+    private func setUpNowPlaying() {
+        nowPlaying.onPlay = { if !isPlaying { togglePlayPause() } }
+        nowPlaying.onPause = { if isPlaying { togglePlayPause() } }
+        nowPlaying.onToggle = { togglePlayPause() }
+        nowPlaying.onSeekBy = { seek(by: $0) }
+        nowPlaying.onSeekTo = { seek(to: $0) }
+        nowPlaying.onNext = {
+            if let idx = currentEpisodeIndex, idx + 1 < episodeList.count, !isSwitchingEpisode {
+                Task { await switchToEpisode(episodeList[idx + 1]) }
+            }
+        }
+        nowPlaying.onPrevious = {
+            if let idx = currentEpisodeIndex, idx > 0, !isSwitchingEpisode {
+                Task { await switchToEpisode(episodeList[idx - 1]) }
+            }
+        }
+        nowPlaying.setUp()
+        updateNowPlaying()
+    }
+
+    private func updateNowPlaying() {
+        nowPlaying.update(
+            title: session.item.title,
+            episodeTitle: session.episode?.title,
+            duration: duration,
+            elapsed: currentTime,
+            rate: Double(playbackRate),
+            isPlaying: isPlaying,
+            artworkURLString: session.item.posterURL ?? session.item.backdropURL
+        )
+    }
+
+    /// Scroll wheel / trackpad two-finger scroll adjusts volume with HUD.
+    /// Ignored while a panel or the shortcut sheet is open so lists can scroll.
+    private func installScrollMonitor() {
+        guard scrollMonitor == nil else { return }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            guard event.window === NSApp.keyWindow,
+                  !isDanmakuPanelOpen, !isSubtitlePanelOpen, !showShortcutHelp else {
+                return event
+            }
+            let delta = event.scrollingDeltaY
+            guard delta != 0 else { return event }
+            let step: Float = event.hasPreciseScrollingDeltas
+                ? Float(delta) * 0.0025
+                : Float(delta) * 0.04
+            adjustVolume(by: step)
+            return nil
+        }
+    }
+
+    private func installFullScreenObservers() {
+        guard fullScreenObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        fullScreenObservers = [
+            center.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: nil, queue: .main) { _ in
+                Task { @MainActor in updateTrafficLightsForFullScreen() }
+            },
+            center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: nil, queue: .main) { _ in
+                Task { @MainActor in setTrafficLightsHidden(false) }
+            },
+        ]
+    }
+
+    /// In full screen the traffic lights follow the controls: hidden while
+    /// immersed, back when controls show. Always restored on exit/teardown.
+    private func updateTrafficLightsForFullScreen() {
+        guard let window = NSApp.keyWindow else { return }
+        let isFullScreen = window.styleMask.contains(.fullScreen)
+        setTrafficLightsHidden(isFullScreen && !controlsVisible)
+    }
+
+    private func setTrafficLightsHidden(_ hidden: Bool) {
+        guard let window = NSApp.keyWindow else { return }
+        for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(type)?.isHidden = hidden
+        }
+    }
+
+    // MARK: - Shortcut cheat sheet
+
+    private var shortcutHelpCard: some View {
+        let rows: [(String, String)] = [
+            ("空格 / 双击画面", "播放 / 暂停"),
+            ("单击画面", "显示 / 隐藏控件"),
+            ("← → 或 J / L", "快退 / 快进 10 秒"),
+            ("↑ ↓ 或滚轮", "音量增减"),
+            ("M", "静音"),
+            ("F", "全屏"),
+            ("P", "画中画"),
+            ("D", "开关弹幕"),
+            ("S", "开关字幕"),
+            ("[ ]", "减速 / 加速"),
+            ("?", "快捷键一览"),
+            ("Esc", "关闭播放器"),
+        ]
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("播放快捷键")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    showShortcutHelp = false
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+                .help("关闭 (Esc)")
+                .accessibilityLabel("关闭快捷键一览")
+            }
+            LazyVGrid(
+                columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
+                alignment: .leading,
+                spacing: 10
+            ) {
+                ForEach(rows, id: \.0) { row in
+                    HStack(spacing: 10) {
+                        Text(row.0)
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(LightsOutTheme.accentBright)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .frame(minWidth: 92, alignment: .leading)
+                        Text(row.1)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.white.opacity(0.88))
+                    }
+                }
+            }
+            Text("画中画里不显示弹幕和字幕，这是系统限制。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.55))
+        }
+        .padding(24)
+        .frame(width: 560)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .environment(\.colorScheme, .dark)
     }
 
     // MARK: - Danmaku Actions
@@ -1602,22 +1887,48 @@ struct PlayerOverlayView: View {
     }
 }
 
+/// AVPlayerLayer-backed surface (instead of AVPlayerView) so the layer can
+/// be handed to AVPictureInPictureController.
 private struct VideoSurfaceView: NSViewRepresentable {
     let player: AVPlayer
+    var onLayerReady: (AVPlayerLayer) -> Void = { _ in }
 
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.player = player
-        view.controlsStyle = .none
-        view.videoGravity = .resizeAspect
-        view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.black.cgColor
+    func makeNSView(context: Context) -> PlayerLayerHostView {
+        let view = PlayerLayerHostView()
+        view.playerLayer.player = player
+        DispatchQueue.main.async { onLayerReady(view.playerLayer) }
         return view
     }
 
-    func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        if nsView.player !== player {
-            nsView.player = player
+    func updateNSView(_ nsView: PlayerLayerHostView, context: Context) {
+        if nsView.playerLayer.player !== player {
+            nsView.playerLayer.player = player
         }
+    }
+}
+
+private final class PlayerLayerHostView: NSView {
+    let playerLayer = AVPlayerLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        playerLayer.videoGravity = .resizeAspect
+        playerLayer.backgroundColor = NSColor.black.cgColor
+        layer?.addSublayer(playerLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.frame = bounds
+        CATransaction.commit()
     }
 }

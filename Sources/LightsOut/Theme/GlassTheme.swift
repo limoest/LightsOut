@@ -112,6 +112,43 @@ private final class RemoteImageCache {
     }
 }
 
+/// Warms the artwork cache ahead of display (home posters, the next hero
+/// backdrop) so scrolling / carousel rotation never waits on the network.
+/// Fire-and-forget at utility priority with bounded concurrency; cached and
+/// in-flight URLs are skipped, and the cache's cost limits still apply.
+enum PosterImagePrefetcher {
+    @MainActor
+    static func prefetch(_ urlStrings: [String?], limit: Int = 24) {
+        var seen = Set<String>()
+        var urls: [String] = []
+        for case let url? in urlStrings where !url.isEmpty && seen.insert(url).inserted {
+            urls.append(url)
+            if urls.count >= limit { break }
+        }
+        let pending = urls.filter { RemoteImageCache.shared.image(for: $0) == nil }
+        guard !pending.isEmpty else { return }
+        Task(priority: .utility) {
+            await withTaskGroup(of: Void.self) { group in
+                var nextIndex = 0
+                // Keep at most 4 downloads in flight so prefetching never
+                // competes with artwork the user is actually looking at.
+                while nextIndex < min(4, pending.count) {
+                    let url = pending[nextIndex]
+                    nextIndex += 1
+                    group.addTask { _ = await RemoteImageCache.shared.fetch(from: url) }
+                }
+                for await _ in group {
+                    if nextIndex < pending.count {
+                        let url = pending[nextIndex]
+                        nextIndex += 1
+                        group.addTask { _ = await RemoteImageCache.shared.fetch(from: url) }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Renders a pre-blurred poster/backdrop image at a locked 120fps (zero per-frame blur shader cost).
 struct PreBlurredArtworkView: View {
     let primaryURL: String?

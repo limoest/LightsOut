@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Environment(AppStore.self) private var store
@@ -8,6 +9,7 @@ struct ContentView: View {
     @State private var escMonitor: Any?
     @AppStorage("selectedTab") private var storedTabRaw: String = AppTab.home.rawValue
     @State private var didRestoreTab = false
+    @State private var isDropTargeted = false
 
     private var scheme: ColorScheme {
         appearanceController.resolvedColorScheme(for: store.settings.appearance)
@@ -132,6 +134,32 @@ struct ContentView: View {
                 .zIndex(40)
             }
 
+            // Drag-and-drop hover feedback: dashed frame + hint, never
+            // hit-testable so it cannot interfere with the drop itself.
+            if isDropTargeted && store.activePlayback == nil {
+                ZStack {
+                    Color.black.opacity(0.28)
+                    VStack(spacing: 10) {
+                        Image(systemName: "play.rectangle.on.rectangle")
+                            .font(.system(size: 40, weight: .light))
+                        Text("松开以播放")
+                            .font(.system(size: 16, weight: .semibold))
+                        Text("支持 mp4 / mkv / mov / avi / webm 等视频文件，可多选")
+                            .font(.system(size: 12))
+                            .opacity(0.75)
+                    }
+                    .foregroundStyle(.white)
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                        .foregroundStyle(LightsOutTheme.accentBright)
+                        .padding(18)
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .transition(.opacity)
+                .zIndex(50)
+            }
+
             // Floating toast feedback with smooth fade-in & fade-out
             ZStack {
                 if let toast = store.toastMessage {
@@ -157,6 +185,10 @@ struct ContentView: View {
             .animation(.easeInOut(duration: 0.24), value: store.toastMessage?.id)
             .allowsHitTesting(false)
             .zIndex(60)
+        }
+        .animation(.easeInOut(duration: 0.18), value: isDropTargeted)
+        .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers: providers)
         }
         .environment(\.colorScheme, scheme)
         .preferredColorScheme(scheme)
@@ -227,6 +259,45 @@ struct ContentView: View {
             .allowsHitTesting(isSelected)
             .accessibilityHidden(!isSelected)
             .zIndex(isSelected ? 1 : 0)
+    }
+
+    /// Window-wide video drop. While playing, decline so the player's own
+    /// drop handling (subtitles/danmaku) keeps priority.
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        guard store.activePlayback == nil else { return false }
+        let fileProviders = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+        }
+        guard !fileProviders.isEmpty else { return false }
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in fileProviders {
+                if let url = await loadFileURL(from: provider) {
+                    urls.append(url)
+                }
+            }
+            if urls.isEmpty {
+                store.showToast("无法读取拖入的文件", isError: true)
+            } else {
+                LocalVideoOpener.open(urls: urls, store: store)
+            }
+        }
+        return true
+    }
+
+    private func loadFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data,
+                   let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
     }
 
     private func updateEscapeMonitor(active: Bool) {

@@ -137,6 +137,9 @@ struct DanmakuConfig: Hashable, Codable, Sendable {
     var displayAreaRatio: Double = 0.55
     var speedSeconds: Double = 9.0
     var offsetSeconds: Double = 0.0
+    /// Comments containing any of these words are hidden. Edited in
+    /// Settings → 弹幕 as comma/newline-separated text.
+    var blockedWords: [String] = []
 
     init() {}
 
@@ -152,6 +155,7 @@ struct DanmakuConfig: Hashable, Codable, Sendable {
         displayAreaRatio = try c.decodeIfPresent(Double.self, forKey: .displayAreaRatio) ?? 0.55
         speedSeconds = try c.decodeIfPresent(Double.self, forKey: .speedSeconds) ?? 9.0
         offsetSeconds = try c.decodeIfPresent(Double.self, forKey: .offsetSeconds) ?? 0.0
+        blockedWords = try c.decodeIfPresent([String].self, forKey: .blockedWords) ?? []
     }
 }
 

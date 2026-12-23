@@ -7,6 +7,7 @@ struct HomeView: View {
 
     @Environment(AppStore.self) private var store
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum DoubanHotTab: String, CaseIterable, Identifiable {
         case movie = "电影"
@@ -51,6 +52,24 @@ struct HomeView: View {
         doubanHotTab == .movie ? store.doubanHotMovies : store.doubanHotTV
     }
 
+    /// First-load states: skeleton placeholders show only while a section
+    /// has never produced data, never over content already on screen.
+    private var isLoadingDouban: Bool {
+        (store.isRefreshingDoubanHot || !hasAttemptedDoubanLoad) && activeDoubanHotItems.isEmpty
+    }
+
+    private var isLoadingTrending: Bool {
+        (store.isRefreshingHome || !hasAttemptedTrendingLoad) && showcaseItems.isEmpty
+    }
+
+    private var isLoadingHero: Bool {
+        // Trending only counts when TMDB is actually configured; otherwise
+        // hasAttemptedTrendingLoad never flips and the skeleton would stick.
+        let trendingPending = store.settings.metadataMode == .tmdb
+            && !store.tmdbAPIKey.isEmpty && !hasAttemptedTrendingLoad
+        return heroItems.isEmpty && (!hasAttemptedDoubanLoad || trendingPending)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
@@ -78,8 +97,12 @@ struct HomeView: View {
                             }
                         }
                     )
+                } else if isLoadingHero {
+                    heroSkeleton
+                        .transition(.opacity)
                 } else {
                     emptyHeroHeader
+                        .transition(.opacity)
                 }
 
                 VStack(alignment: .leading, spacing: 32) {
@@ -185,15 +208,9 @@ struct HomeView: View {
                         }
                         .padding(.horizontal, 32)
 
-                        if (store.isRefreshingDoubanHot || !hasAttemptedDoubanLoad) && activeDoubanHotItems.isEmpty {
-                            HStack(spacing: 10) {
-                                ProgressView().controlSize(.small)
-                                Text("正在加载豆瓣热门…")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                            }
-                            .padding(.horizontal, 32)
-                            .padding(.vertical, 28)
+                        if isLoadingDouban {
+                            posterSkeletonGrid(count: 12)
+                                .transition(.opacity)
                         } else if !activeDoubanHotItems.isEmpty {
                             LazyVGrid(
                                 columns: [GridItem(.adaptive(minimum: 166, maximum: 205), spacing: 18)],
@@ -281,15 +298,9 @@ struct HomeView: View {
                         sectionHeader(title: "本周热门", subtitle: "由你配置的 TMDB 接口实时加载") {
                             EmptyView()
                         }
-                        if store.isRefreshingHome || !hasAttemptedTrendingLoad {
-                            HStack(spacing: 10) {
-                                ProgressView().controlSize(.small)
-                                Text("正在加载本周热门…")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                            }
-                            .padding(.horizontal, 32)
-                            .padding(.vertical, 28)
+                        if isLoadingTrending {
+                            posterSkeletonGrid(count: 12)
+                                .transition(.opacity)
                         } else {
                             emptySectionRow(
                                 icon: "chart.line.uptrend.xyaxis",
@@ -303,6 +314,10 @@ struct HomeView: View {
                 }
                 .padding(.bottom, 120) // clearance for floating Liquid Glass bar
             }
+            // Skeleton -> content crossfades; layout itself is not animated.
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: isLoadingDouban)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: isLoadingTrending)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: isLoadingHero)
         }
         .ignoresSafeArea(edges: .top)
         .task(id: "\(store.settings.metadataMode.rawValue)-\(store.tmdbAPIKey.count)-\(store.settings.metadataProxyURL)") {
@@ -311,6 +326,82 @@ struct HomeView: View {
         .task {
             await refreshDoubanHot(force: false)
         }
+    }
+
+    // MARK: - First-load skeletons
+
+    /// Hero-shaped placeholder while the first data load is in flight, so
+    /// the page never opens on a blank header that then jumps.
+    private var heroSkeleton: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Spacer()
+            skeletonBar(width: 120, height: 16)
+            skeletonBar(width: 340, height: 42)
+            skeletonBar(width: 460, height: 16)
+            skeletonBar(width: 220, height: 36)
+        }
+        .padding(.horizontal, 32)
+        .padding(.bottom, 36)
+        .frame(maxWidth: .infinity, minHeight: 420, alignment: .bottomLeading)
+        .background {
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(LightsOutTheme.subtleCard(for: scheme))
+                .overlay { shimmer }
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        }
+        .padding(.horizontal, 32)
+        .padding(.top, 24)
+        .accessibilityHidden(true)
+    }
+
+    /// Poster-wall-shaped placeholder with the same grid metrics as the
+    /// real sections, so content replaces it without a layout shift.
+    private func posterSkeletonGrid(count: Int) -> some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 166, maximum: 205), spacing: 18)],
+            spacing: 22
+        ) {
+            ForEach(0..<count, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 8) {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(LightsOutTheme.subtleCard(for: scheme))
+                        .aspectRatio(1 / 1.46, contentMode: .fit)
+                        .overlay { shimmer }
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    skeletonBar(width: 110, height: 13)
+                    skeletonBar(width: 64, height: 11)
+                }
+            }
+        }
+        .padding(.horizontal, 32)
+        .accessibilityHidden(true)
+    }
+
+    private func skeletonBar(width: CGFloat, height: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: height / 2, style: .continuous)
+            .fill(LightsOutTheme.subtleCard(for: scheme))
+            .frame(width: width, height: height)
+            .overlay { shimmer }
+            .clipShape(RoundedRectangle(cornerRadius: height / 2, style: .continuous))
+    }
+
+    /// Soft light sweep over skeleton blocks; fully static under
+    /// Reduce Motion.
+    private var shimmer: some View {
+        HomeSkeletonShimmer(reduceMotion: reduceMotion, scheme: scheme)
+    }
+
+    /// Warms artwork for what is about to be seen: every hero backdrop
+    /// (so the next carousel slide is already decoded) plus the first
+    /// screen of posters from each home section.
+    private func prefetchHomeArtwork() {
+        var urls: [String?] = []
+        urls += heroItems.map { $0.backdropURL ?? $0.posterURL }
+        urls += store.doubanHotMovies.prefix(12).map(\.posterURL)
+        urls += store.doubanHotTV.prefix(12).map(\.posterURL)
+        urls += store.homeBackdropItems.prefix(18).map(\.posterURL)
+        urls += store.watchHistory.prefix(10).map { $0.item.posterURL }
+        PosterImagePrefetcher.prefetch(urls, limit: 36)
     }
 
     private var emptyHeroHeader: some View {
@@ -404,11 +495,13 @@ struct HomeView: View {
         store.homeBackdropItems = items
         store.isRefreshingHome = false
         hasAttemptedTrendingLoad = true
+        prefetchHomeArtwork()
     }
 
     private func refreshDoubanHot(force: Bool) async {
         if !force && !store.doubanHotMovies.isEmpty && !store.doubanHotTV.isEmpty {
             hasAttemptedDoubanLoad = true
+            prefetchHomeArtwork()
             return
         }
         store.isRefreshingDoubanHot = true
@@ -419,5 +512,38 @@ struct HomeView: View {
         if !t.isEmpty { store.doubanHotTV = t }
         store.isRefreshingDoubanHot = false
         hasAttemptedDoubanLoad = true
+        prefetchHomeArtwork()
+    }
+}
+
+/// Diagonal light sweep used by the home skeletons. One shared phase
+/// state per block; under Reduce Motion it renders nothing at all.
+private struct HomeSkeletonShimmer: View {
+    let reduceMotion: Bool
+    let scheme: ColorScheme
+    @State private var phase: CGFloat = -1
+
+    var body: some View {
+        GeometryReader { geo in
+            if !reduceMotion {
+                LinearGradient(
+                    colors: [
+                        .clear,
+                        Color.white.opacity(scheme == .dark ? 0.10 : 0.45),
+                        .clear
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: max(geo.size.width * 0.6, 40))
+                .offset(x: phase * (geo.size.width + max(geo.size.width * 0.6, 40)))
+                .onAppear {
+                    withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: false)) {
+                        phase = 1
+                    }
+                }
+            }
+        }
+        .allowsHitTesting(false)
     }
 }

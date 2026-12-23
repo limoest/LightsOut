@@ -557,4 +557,67 @@ struct StableIDTests {
         #expect(!WebLoginSessionCleaner.cookieDomain("quark.cn.evil.com", matches: "quark.cn"))
         #expect(!WebLoginSessionCleaner.cookieDomain("pan.quark.cn", matches: ""))
     }
+
+    @Test func `unicode and long inputs stay deterministic and distinct`() {
+        let title = "流浪地球2 · 2023 · 4K HDR 杜比视界"
+        #expect(StableID.hexDigest(title) == StableID.hexDigest(title))
+        #expect(StableID.hexDigest(title).count == 16)
+        #expect(StableID.hexDigest(title) != StableID.hexDigest(title + " "))
+        let long = String(repeating: "关灯", count: 5000)
+        #expect(StableID.hexDigest(long) == StableID.hexDigest(long))
+        #expect(StableID.hexDigest(long) != StableID.hexDigest(long + "关"))
+    }
+
+    @Test func `prefix separates namespaces and digest is lowercase hex`() {
+        let value = "https://pan.quark.cn/s/abc123"
+        #expect(StableID.stableID(prefix: "ps", value: value)
+            != StableID.stableID(prefix: "cms", value: value))
+        let digest = StableID.hexDigest(value)
+        #expect(digest.allSatisfy { $0.isHexDigit && !$0.isUppercase })
+    }
+
+    @Test func `empty components differ from missing components`() {
+        #expect(StableID.stableID(prefix: "ps", components: [])
+            != StableID.stableID(prefix: "ps", components: [""]))
+        #expect(StableID.stableID(prefix: "ps", components: ["a", ""])
+            != StableID.stableID(prefix: "ps", components: ["a"]))
+        #expect(StableID.stableID(prefix: "ps", components: ["only"])
+            == StableID.stableID(prefix: "ps", value: "only"))
+    }
+}
+
+@Suite("Resume Position")
+struct ResumePositionTests {
+    @Test @MainActor func `finished at ninety five percent or under a minute left`() {
+        // >= 95% watched counts as finished.
+        #expect(AppStore.isFinished(positionSeconds: 950, durationSeconds: 1000))
+        #expect(AppStore.isFinished(positionSeconds: 6840, durationSeconds: 7200))
+        // Under a minute left counts as finished even below 95%.
+        #expect(AppStore.isFinished(positionSeconds: 945, durationSeconds: 1000))
+        #expect(AppStore.isFinished(positionSeconds: 941, durationSeconds: 1000))
+    }
+
+    @Test @MainActor func `not finished before the thresholds`() {
+        #expect(!AppStore.isFinished(positionSeconds: 940, durationSeconds: 1000)) // 94%, exactly 60s left
+        #expect(!AppStore.isFinished(positionSeconds: 6839, durationSeconds: 7200))
+        #expect(!AppStore.isFinished(positionSeconds: 600, durationSeconds: 7200))
+    }
+
+    @Test @MainActor func `degenerate durations and positions never finish`() {
+        #expect(!AppStore.isFinished(positionSeconds: 100, durationSeconds: 0))
+        #expect(!AppStore.isFinished(positionSeconds: 100, durationSeconds: -5))
+        #expect(!AppStore.isFinished(positionSeconds: 0, durationSeconds: 1000))
+        #expect(!AppStore.isFinished(positionSeconds: 5, durationSeconds: 6))
+    }
+
+    @Test @MainActor func `episode number parsing for cross-line resume`() {
+        #expect(AppStore.episodeNumber(in: "第12集") == 12)
+        #expect(AppStore.episodeNumber(in: "第 3 话") == 3)
+        #expect(AppStore.episodeNumber(in: "EP08") == 8)
+        #expect(AppStore.episodeNumber(in: "E3") == 3)
+        #expect(AppStore.episodeNumber(in: "12") == 12)
+        #expect(AppStore.episodeNumber(in: "幕后花絮") == nil)
+        #expect(AppStore.episodeNumber(in: "第0集") == nil)
+        #expect(AppStore.episodeNumber(in: "") == nil)
+    }
 }

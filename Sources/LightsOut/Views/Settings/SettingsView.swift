@@ -17,12 +17,18 @@ struct SettingsView: View {
     @State private var showSourceGuide: Bool = false
     @State private var showICloudRestoreConfirm: Bool = false
     @State private var pendingBackupSummary: ICloudBackupSummary?
+    @State private var blockedWordsDraft: String = ""
+    @State private var didLoadBlockedWords: Bool = false
+    @State private var cacheUsageText: String = "计算中…"
+    @State private var isClearingCache: Bool = false
+    @State private var showExportBackupConfirm: Bool = false
+    @State private var pendingImport: PendingConfigImport?
 
     private let aggregator = SearchAggregator()
     private let doubanGreen = Color(red: 0.20, green: 0.72, blue: 0.44)
 
     /// Section titles in display order, used by the anchor chips.
-    private static let sectionNames = ["网盘账号", "豆瓣", "外观", "播放", "iCloud", "搜索", "海报", "弹幕", "字幕", "关于"]
+    private static let sectionNames = ["网盘账号", "豆瓣", "搜索", "播放", "弹幕", "字幕", "海报", "外观", "iCloud", "关于"]
 
     var body: some View {
         @Bindable var bindableStore = store
@@ -253,167 +259,7 @@ struct SettingsView: View {
                     }
                 }
 
-                // 2. Appearance
-                sectionTitle("外观")
-                RoundedGroupedCard {
-                    settingRow(title: "主题模式", subtitle: "深色为沉浸暗夜海报墙，浅色为清透亮白玻璃风格") {
-                        Picker("", selection: $bindableStore.settings.appearance) {
-                            ForEach(AppearanceMode.allCases) { mode in
-                                Text(mode.title).tag(mode)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .fixedSize()
-                    }
-                    Divider().opacity(0.4).padding(.horizontal, 16)
-                    settingRow(
-                        title: "底栏玻璃不透明度",
-                        subtitle: "向左更通透，向右更实底易读（拖动时可直接看底部效果）"
-                    ) {
-                        HStack(spacing: 10) {
-                            Slider(value: $bindableStore.settings.glassBarOpacity, in: 0...1)
-                                .frame(width: 170)
-                                .tint(LightsOutTheme.accent)
-                            Text("\(Int((store.settings.glassBarOpacity * 100).rounded()))%")
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                                .frame(width: 40, alignment: .trailing)
-                        }
-                    }
-                    Divider().opacity(0.4).padding(.horizontal, 16)
-                    settingRow(title: "首页显示示例海报", subtitle: "未配置 TMDB 榜单时预览深色大图海报墙效果") {
-                        Toggle("", isOn: $bindableStore.settings.showDemoShowcaseOnHome)
-                            .labelsHidden()
-                            .tint(LightsOutTheme.accent)
-                    }
-                }
-
-                // 3. Playback & External Player (ZERO vendor names!)
-                sectionTitle("播放")
-                RoundedGroupedCard {
-                    settingRow(title: "优先最高画质 / 原画", subtitle: "播放网盘视频时默认尝试原画直链与最高码率档位") {
-                        Toggle("", isOn: $bindableStore.settings.preferHighestQuality)
-                            .labelsHidden()
-                            .tint(LightsOutTheme.accent)
-                    }
-                    Divider().opacity(0.4).padding(.horizontal, 16)
-                    settingRow(
-                        title: "「用第三方打开」默认应用",
-                        subtitle: store.settings.externalPlayerDisplayName.map { "当前：\($0)" } ?? "未指定时会自动弹窗让你选择本机已安装的播放器"
-                    ) {
-                        HStack(spacing: 8) {
-                            if store.settings.externalPlayerAppPath != nil {
-                                Button("清除") {
-                                    store.settings.externalPlayerAppPath = nil
-                                    store.settings.externalPlayerDisplayName = nil
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                            Button("选择应用") {
-                                if let picked = ExternalPlayerLauncher.chooseExternalApp() {
-                                    store.settings.externalPlayerAppPath = picked.path
-                                    store.settings.externalPlayerDisplayName = picked.name
-                                    store.showToast("已设置默认第三方应用：\(picked.name)")
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-                    Divider().opacity(0.4).padding(.horizontal, 16)
-                    settingRow(title: "关闭播放后自动清理临时文件", subtitle: "避免临时转存的剧集占用你的网盘空间") {
-                        Toggle("", isOn: $bindableStore.settings.autoCleanTempFolder)
-                            .labelsHidden()
-                            .tint(LightsOutTheme.accent)
-                    }
-                }
-
-                // 3b. iCloud Drive Sync
-                sectionTitle("iCloud")
-                RoundedGroupedCard {
-                    settingRow(
-                        title: "开启自动同步",
-                        subtitle: store.settings.iCloudSync.lastSyncedAt.map {
-                            "上次同步：\($0.formatted(.relative(presentation: .named))) · 同步目录：\(iCloudFolderLabel)"
-                        } ?? "把追剧、收藏、播放进度、搜索源和豆瓣记录同步到你的 iCloud 云盘（\(iCloudFolderLabel)）"
-                    ) {
-                        Toggle("", isOn: $bindableStore.settings.iCloudSync.isEnabled)
-                            .labelsHidden()
-                            .tint(LightsOutTheme.accent)
-                            .onChange(of: store.settings.iCloudSync.isEnabled) { _, newValue in
-                                if newValue {
-                                    Task { await store.syncWithICloud(silent: false) }
-                                }
-                            }
-                    }
-                    Divider().opacity(0.4).padding(.horizontal, 16)
-                    settingRow(
-                        title: "同步目录",
-                        subtitle: ICloudSyncService.isDefaultICloudAvailable
-                            ? "默认使用系统 iCloud 云盘「关灯」文件夹，无需开发者账号即可多台 Mac 自动同步"
-                            : "未检测到系统 iCloud 云盘，请手动指定同步文件夹"
-                    ) {
-                        HStack(spacing: 8) {
-                            if store.settings.iCloudSync.customFolderPath != nil {
-                                Button("恢复默认") {
-                                    store.settings.iCloudSync.customFolderPath = nil
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            Button("更改目录") {
-                                chooseSyncFolder()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                    Divider().opacity(0.4).padding(.horizontal, 16)
-                    settingRow(
-                        title: "同步登录凭证与密钥",
-                        subtitle: "默认关闭更安全；开启后会随同步文件一起放到你的私人 iCloud 云盘"
-                    ) {
-                        Toggle("", isOn: $bindableStore.settings.iCloudSync.includeSecrets)
-                            .labelsHidden()
-                            .tint(LightsOutTheme.accent)
-                            .onChange(of: store.settings.iCloudSync.includeSecrets) { _, newValue in
-                                guard newValue else { return }
-                                if store.settings.iCloudSync.isEnabled {
-                                    Task { await store.syncWithICloud(silent: false) }
-                                } else {
-                                    store.showToast("已开启，点击「同步到 iCloud」即可备份密钥与凭证")
-                                }
-                            }
-                    }
-                    Divider().opacity(0.4).padding(.horizontal, 16)
-                    settingRow(
-                        title: "备份与恢复",
-                        subtitle: "把当前设备的数据写入 iCloud，或将云端备份恢复到这台 Mac"
-                    ) {
-                        HStack(spacing: 8) {
-                            Button {
-                                Task { await store.pushToICloud() }
-                            } label: {
-                                Label(store.isSyncingICloud ? "处理中…" : "同步到 iCloud", systemImage: "icloud.and.arrow.up")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(LightsOutTheme.accent)
-                            .controlSize(.small)
-                            .disabled(store.isSyncingICloud)
-
-                            Button {
-                                Task { await prepareICloudRestore() }
-                            } label: {
-                                Label("从 iCloud 恢复", systemImage: "icloud.and.arrow.down")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(store.isSyncingICloud)
-                        }
-                    }
-                }
-
-                // 4. Search Sources (ultra-simple one-bar importer)
+                // 2. Search Sources (ultra-simple one-bar importer)
                 HStack(spacing: 10) {
                     sectionTitle("搜索")
                     Spacer()
@@ -571,40 +417,46 @@ struct SettingsView: View {
                     }
                 }
 
-                // 5. Metadata (editable endpoint list + zero-key fallback)
-                HStack(spacing: 10) {
-                    sectionTitle("海报")
-                    Spacer()
-                    addCircleButton(help: "添加海报接口") {
-                        addingEndpointCategory = .metadata
+                // 3. Playback & External Player (ZERO vendor names!)
+                sectionTitle("播放")
+                RoundedGroupedCard {
+                    settingRow(title: "优先最高画质 / 原画", subtitle: "播放网盘视频时默认尝试原画直链与最高码率档位") {
+                        Toggle("", isOn: $bindableStore.settings.preferHighestQuality)
+                            .labelsHidden()
+                            .tint(LightsOutTheme.accent)
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "「用第三方打开」默认应用",
+                        subtitle: store.settings.externalPlayerDisplayName.map { "当前：\($0)" } ?? "未指定时会自动弹窗让你选择本机已安装的播放器"
+                    ) {
+                        HStack(spacing: 8) {
+                            if store.settings.externalPlayerAppPath != nil {
+                                Button("清除") {
+                                    store.settings.externalPlayerAppPath = nil
+                                    store.settings.externalPlayerDisplayName = nil
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            Button("选择应用") {
+                                if let picked = ExternalPlayerLauncher.chooseExternalApp() {
+                                    store.settings.externalPlayerAppPath = picked.path
+                                    store.settings.externalPlayerDisplayName = picked.name
+                                    store.showToast("已设置默认第三方应用：\(picked.name)")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(title: "关闭播放后自动清理临时文件", subtitle: "避免临时转存的剧集占用你的网盘空间") {
+                        Toggle("", isOn: $bindableStore.settings.autoCleanTempFolder)
+                            .labelsHidden()
+                            .tint(LightsOutTheme.accent)
                     }
                 }
-                RoundedGroupedCard {
-                    endpointListBody(
-                        endpoints: store.settings.metadataEndpoints,
-                        category: .metadata,
-                        emptyRows: [
-                            ("免配置自动", "默认复用搜索源与公开信息补全海报，无需填 Key"),
-                            ("TMDB 接口", "点右上角「+」填入免费 Key，获取超清横版大图与榜单")
-                        ],
-                        onToggle: { id, val in
-                            if let i = store.settings.metadataEndpoints.firstIndex(where: { $0.id == id }) {
-                                store.settings.metadataEndpoints[i].isEnabled = val
-                                store.settings.metadataMode = store.settings.metadataEndpoints.contains(where: \.isEnabled) ? .tmdb : .autoNoKey
-                            }
-                        },
-                        onEdit: { ep in editingEndpointItem = (.metadata, ep) },
-                        onDelete: { id in
-                            store.deleteEndpointSecrets(for: id)
-                            store.settings.metadataEndpoints.removeAll { $0.id == id }
-                            if store.settings.metadataEndpoints.isEmpty {
-                                store.settings.metadataMode = .autoNoKey
-                            }
-                        }
-                    )
-                }
 
-                // 6. Danmaku (clean editable endpoint list — no forced hardcoded platform)
+                // 4. Danmaku (clean editable endpoint list — no forced hardcoded platform)
                 HStack(spacing: 10) {
                     sectionTitle("弹幕")
                     Spacer()
@@ -617,6 +469,35 @@ struct SettingsView: View {
                         Toggle("", isOn: $bindableStore.settings.danmaku.isEnabledByDefault)
                             .labelsHidden()
                             .tint(LightsOutTheme.accent)
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("弹幕屏蔽词")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                        Text("含这些词的弹幕不会显示。用逗号或换行分隔，改完即时生效。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                        TextEditor(text: $blockedWordsDraft)
+                            .font(.system(size: 12.5))
+                            .frame(height: 58)
+                            .scrollContentBackground(.hidden)
+                            .padding(6)
+                            .background(LightsOutTheme.subtleCard(for: scheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+                            .accessibilityLabel("弹幕屏蔽词")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                    .onAppear {
+                        if !didLoadBlockedWords {
+                            blockedWordsDraft = store.settings.danmaku.blockedWords.joined(separator: "\n")
+                            didLoadBlockedWords = true
+                        }
+                    }
+                    .onChange(of: blockedWordsDraft) { _, newValue in
+                        guard didLoadBlockedWords else { return }
+                        store.settings.danmaku.blockedWords = Self.parseBlockedWords(newValue)
                     }
                     Divider().opacity(0.4).padding(.horizontal, 16)
                     endpointListBody(
@@ -639,7 +520,7 @@ struct SettingsView: View {
                     )
                 }
 
-                // 7. Subtitles (clean editable endpoint list)
+                // 5. Subtitles (clean editable endpoint list)
                 HStack(spacing: 10) {
                     sectionTitle("字幕")
                     Spacer()
@@ -672,6 +553,160 @@ struct SettingsView: View {
                             store.settings.subtitle.endpoints.removeAll { $0.id == id }
                         }
                     )
+                }
+
+                // 6. Metadata (editable endpoint list + zero-key fallback)
+                HStack(spacing: 10) {
+                    sectionTitle("海报")
+                    Spacer()
+                    addCircleButton(help: "添加海报接口") {
+                        addingEndpointCategory = .metadata
+                    }
+                }
+                RoundedGroupedCard {
+                    endpointListBody(
+                        endpoints: store.settings.metadataEndpoints,
+                        category: .metadata,
+                        emptyRows: [
+                            ("免配置自动", "默认复用搜索源与公开信息补全海报，无需填 Key"),
+                            ("TMDB 接口", "点右上角「+」填入免费 Key，获取超清横版大图与榜单")
+                        ],
+                        onToggle: { id, val in
+                            if let i = store.settings.metadataEndpoints.firstIndex(where: { $0.id == id }) {
+                                store.settings.metadataEndpoints[i].isEnabled = val
+                                store.settings.metadataMode = store.settings.metadataEndpoints.contains(where: \.isEnabled) ? .tmdb : .autoNoKey
+                            }
+                        },
+                        onEdit: { ep in editingEndpointItem = (.metadata, ep) },
+                        onDelete: { id in
+                            store.deleteEndpointSecrets(for: id)
+                            store.settings.metadataEndpoints.removeAll { $0.id == id }
+                            if store.settings.metadataEndpoints.isEmpty {
+                                store.settings.metadataMode = .autoNoKey
+                            }
+                        }
+                    )
+                }
+
+                // 7. Appearance
+                sectionTitle("外观")
+                RoundedGroupedCard {
+                    settingRow(title: "主题模式", subtitle: "深色为沉浸暗夜海报墙，浅色为清透亮白玻璃风格") {
+                        Picker("", selection: $bindableStore.settings.appearance) {
+                            ForEach(AppearanceMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .fixedSize()
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "底栏玻璃不透明度",
+                        subtitle: "向左更通透，向右更实底易读（拖动时可直接看底部效果）"
+                    ) {
+                        HStack(spacing: 10) {
+                            Slider(value: $bindableStore.settings.glassBarOpacity, in: 0...1)
+                                .frame(width: 170)
+                                .tint(LightsOutTheme.accent)
+                            Text("\(Int((store.settings.glassBarOpacity * 100).rounded()))%")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                .frame(width: 40, alignment: .trailing)
+                        }
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(title: "首页显示示例海报", subtitle: "未配置 TMDB 榜单时预览深色大图海报墙效果") {
+                        Toggle("", isOn: $bindableStore.settings.showDemoShowcaseOnHome)
+                            .labelsHidden()
+                            .tint(LightsOutTheme.accent)
+                    }
+                }
+
+                // 8. iCloud Drive Sync
+                sectionTitle("iCloud")
+                RoundedGroupedCard {
+                    settingRow(
+                        title: "开启自动同步",
+                        subtitle: store.settings.iCloudSync.lastSyncedAt.map {
+                            "上次同步：\($0.formatted(.relative(presentation: .named))) · 同步目录：\(iCloudFolderLabel)"
+                        } ?? "把追剧、收藏、播放进度、搜索源和豆瓣记录同步到你的 iCloud 云盘（\(iCloudFolderLabel)）"
+                    ) {
+                        Toggle("", isOn: $bindableStore.settings.iCloudSync.isEnabled)
+                            .labelsHidden()
+                            .tint(LightsOutTheme.accent)
+                            .onChange(of: store.settings.iCloudSync.isEnabled) { _, newValue in
+                                if newValue {
+                                    Task { await store.syncWithICloud(silent: false) }
+                                }
+                            }
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "同步目录",
+                        subtitle: ICloudSyncService.isDefaultICloudAvailable
+                            ? "默认使用系统 iCloud 云盘「关灯」文件夹，无需开发者账号即可多台 Mac 自动同步"
+                            : "未检测到系统 iCloud 云盘，请手动指定同步文件夹"
+                    ) {
+                        HStack(spacing: 8) {
+                            if store.settings.iCloudSync.customFolderPath != nil {
+                                Button("恢复默认") {
+                                    store.settings.iCloudSync.customFolderPath = nil
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            Button("更改目录") {
+                                chooseSyncFolder()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "同步登录凭证与密钥",
+                        subtitle: "默认关闭更安全；开启后会随同步文件一起放到你的私人 iCloud 云盘"
+                    ) {
+                        Toggle("", isOn: $bindableStore.settings.iCloudSync.includeSecrets)
+                            .labelsHidden()
+                            .tint(LightsOutTheme.accent)
+                            .onChange(of: store.settings.iCloudSync.includeSecrets) { _, newValue in
+                                guard newValue else { return }
+                                if store.settings.iCloudSync.isEnabled {
+                                    Task { await store.syncWithICloud(silent: false) }
+                                } else {
+                                    store.showToast("已开启，点击「同步到 iCloud」即可备份密钥与凭证")
+                                }
+                            }
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "备份与恢复",
+                        subtitle: "把当前设备的数据写入 iCloud，或将云端备份恢复到这台 Mac"
+                    ) {
+                        HStack(spacing: 8) {
+                            Button {
+                                Task { await store.pushToICloud() }
+                            } label: {
+                                Label(store.isSyncingICloud ? "处理中…" : "同步到 iCloud", systemImage: "icloud.and.arrow.up")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(LightsOutTheme.accent)
+                            .controlSize(.small)
+                            .disabled(store.isSyncingICloud)
+
+                            Button {
+                                Task { await prepareICloudRestore() }
+                            } label: {
+                                Label("从 iCloud 恢复", systemImage: "icloud.and.arrow.down")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(store.isSyncingICloud)
+                        }
+                    }
                 }
 
                 // 8. Guide & About
@@ -734,6 +769,52 @@ struct SettingsView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
+
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "图片缓存",
+                        subtitle: "海报磁盘缓存占用 \(cacheUsageText)。清理后海报会重新下载；内存缓存重启后自动释放。"
+                    ) {
+                        Button(isClearingCache ? "清理中…" : "清理缓存") {
+                            Task { await clearImageCache() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isClearingCache)
+                    }
+
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "诊断日志",
+                        subtitle: "记录搜索、播放等失败原因（已脱敏），出问题时导出发给开发者排查。"
+                    ) {
+                        Button {
+                            exportDiagnosticLog()
+                        } label: {
+                            Label("导出日志", systemImage: "doc.text.magnifyingglass")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "数据备份",
+                        subtitle: "导出全部配置、收藏、历史与密钥为 JSON；导入会覆盖当前数据。"
+                    ) {
+                        HStack(spacing: 8) {
+                            Button("导出备份") {
+                                showExportBackupConfirm = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            Button("导入备份") {
+                                chooseBackupToImport()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 32)
@@ -747,6 +828,28 @@ struct SettingsView: View {
         }
         .task(id: store.doubanProfile?.userID) {
             await backfillDoubanAvatarIfNeeded()
+        }
+        .task {
+            await refreshCacheUsage()
+        }
+        .alert("导出备份？", isPresented: $showExportBackupConfirm) {
+            Button("导出（含密钥）", role: .destructive) {
+                exportConfigBackup()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("备份文件包含搜索源、接口配置、收藏、历史，以及登录凭证与 API 密钥的明文。请只保存在你自己的设备上，不要发给任何人。")
+        }
+        .alert("导入备份？", isPresented: Binding(
+            get: { pendingImport != nil },
+            set: { if !$0 { pendingImport = nil } }
+        ), presenting: pendingImport) { pending in
+            Button("覆盖并导入", role: .destructive) {
+                applyConfigImport(pending)
+            }
+            Button("取消", role: .cancel) {}
+        } message: { pending in
+            Text(pending.summary)
         }
         .sheet(isPresented: $isAddingSource) {
             SourceEditorSheet(source: nil) { newSource in
@@ -1307,5 +1410,189 @@ struct SettingsView: View {
             store.settings.searchSources[idx].lastLatencyMs = outcome.latencyMs
         }
         store.showToast(outcome.ok ? "\(source.name)：\(outcome.message) (\(outcome.latencyMs)ms)" : "\(source.name) 连接失败：\(outcome.message)", isError: !outcome.ok)
+    }
+
+    // MARK: - 弹幕屏蔽词 / 缓存 / 日志 / 备份
+
+    private static func parseBlockedWords(_ text: String) -> [String] {
+        var seen = Set<String>()
+        return text
+            .components(separatedBy: CharacterSet(charactersIn: ",，、\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+    }
+
+    /// Cache directories this app may own under ~/Library/Caches.
+    private static var appCacheDirectories: [URL] {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        guard let caches else { return [] }
+        var names = ["LightsOut", "app.lightsout.macos"]
+        if let bundleID = Bundle.main.bundleIdentifier, !names.contains(bundleID) {
+            names.append(bundleID)
+        }
+        return names.map { caches.appendingPathComponent($0, isDirectory: true) }
+    }
+
+    private func refreshCacheUsage() async {
+        let text = await Task.detached(priority: .utility) { () -> String in
+            var bytes = Int64(URLCache.shared.currentDiskUsage)
+            for dir in Self.appCacheDirectories {
+                bytes += Self.directorySize(dir)
+            }
+            return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        }.value
+        cacheUsageText = text
+    }
+
+    private nonisolated static func directorySize(_ url: URL) -> Int64 {
+        guard let enumerator = FileManager.default.enumerator(
+            at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in enumerator {
+            let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if values?.isRegularFile == true {
+                total += Int64(values?.fileSize ?? 0)
+            }
+        }
+        return total
+    }
+
+    private func clearImageCache() async {
+        isClearingCache = true
+        defer { isClearingCache = false }
+        // Disk side only: the in-memory poster NSCache lives privately in
+        // GlassTheme with no clear interface; it is bounded (256 MB) and
+        // released on restart.
+        await Task.detached(priority: .utility) {
+            URLCache.shared.removeAllCachedResponses()
+            for dir in Self.appCacheDirectories {
+                let contents = (try? FileManager.default.contentsOfDirectory(
+                    at: dir, includingPropertiesForKeys: nil
+                )) ?? []
+                for item in contents {
+                    try? FileManager.default.removeItem(at: item)
+                }
+            }
+        }.value
+        AppLog.record(.settings, .warning, "用户清理了图片磁盘缓存")
+        store.showToast("图片缓存已清理")
+        await refreshCacheUsage()
+    }
+
+    private func exportDiagnosticLog() {
+        let panel = NSSavePanel()
+        panel.title = "导出诊断日志"
+        panel.allowedContentTypes = [.plainText]
+        let day = Date().formatted(.iso8601.year().month().day())
+        panel.nameFieldStringValue = "lightsout-diagnostic-\(day).log"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try AppLog.exportText().write(to: url, atomically: true, encoding: .utf8)
+            store.showToast("诊断日志已导出（已脱敏）")
+        } catch {
+            AppLog.failure(.settings, "导出诊断日志", error)
+            store.showToast("导出失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    /// Backup file format. `secrets` holds login credentials and API keys
+    /// in plain text — the export alert warns about this explicitly.
+    private struct ConfigBackupFile: Codable {
+        var formatVersion: Int = 1
+        var exportedAt: Date
+        var state: PersistedState
+        var secrets: [String: String]
+    }
+
+    private struct PendingConfigImport: Identifiable {
+        let id = UUID()
+        let state: PersistedState
+        let secrets: [String: String]
+        var summary: String {
+            let secretText = secrets.isEmpty ? "不含密钥" : "含 \(secrets.count) 项凭证与密钥"
+            return "将覆盖当前数据：\(state.settings.searchSources.count) 个搜索源、\(state.favorites.count) 条收藏、\(state.watchHistory.count) 条历史，\(secretText)。导入后建议重启关灯。"
+        }
+    }
+
+    private func exportConfigBackup() {
+        let panel = NSSavePanel()
+        panel.title = "导出数据备份"
+        panel.allowedContentTypes = [.json]
+        let day = Date().formatted(.iso8601.year().month().day())
+        panel.nameFieldStringValue = "lightsout-backup-\(day).json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let backup = ConfigBackupFile(
+            exportedAt: Date(),
+            state: PersistedState(
+                settings: store.settings,
+                favorites: store.favorites,
+                watchHistory: store.watchHistory,
+                doubanEntries: store.doubanEntries,
+                doubanProfile: store.doubanProfile,
+                quarkProfile: store.quarkProfile,
+                tempFileIDs: store.tempFileIDs
+            ),
+            secrets: KeychainStore.exportAll()
+        )
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(backup).write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            AppLog.record(.settings, .warning, "用户导出了数据备份（含密钥）")
+            store.showToast("备份已导出，请妥善保管（含密钥）")
+        } catch {
+            AppLog.failure(.settings, "导出数据备份", error)
+            store.showToast("导出失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func chooseBackupToImport() {
+        let panel = NSOpenPanel()
+        panel.title = "选择备份文件"
+        panel.allowedContentTypes = [.json]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let backup = try? decoder.decode(ConfigBackupFile.self, from: data) {
+                guard backup.formatVersion >= 1 else {
+                    store.showToast("备份格式版本不受支持", isError: true)
+                    return
+                }
+                pendingImport = PendingConfigImport(state: backup.state, secrets: backup.secrets)
+            } else if let state = try? decoder.decode(PersistedState.self, from: data) {
+                // Bare state.json from Application Support also imports.
+                pendingImport = PendingConfigImport(state: state, secrets: [:])
+            } else {
+                store.showToast("认不出这个文件，不是关灯的备份 JSON", isError: true)
+            }
+        } catch {
+            AppLog.failure(.settings, "读取备份文件", error)
+            store.showToast("读取失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func applyConfigImport(_ pending: PendingConfigImport) {
+        store.settings = pending.state.settings
+        store.favorites = pending.state.favorites
+        store.watchHistory = pending.state.watchHistory
+        store.doubanEntries = pending.state.doubanEntries
+        store.doubanProfile = pending.state.doubanProfile
+        store.quarkProfile = pending.state.quarkProfile
+        store.tempFileIDs = pending.state.tempFileIDs
+        if !pending.secrets.isEmpty {
+            KeychainStore.importAll(pending.secrets)
+            store.reloadSecretsFromKeychain()
+        }
+        pendingImport = nil
+        AppLog.record(.settings, .warning, "用户导入了数据备份（密钥 \(pending.secrets.count) 项）")
+        store.showToast("导入完成，建议重启关灯让全部设置生效")
     }
 }

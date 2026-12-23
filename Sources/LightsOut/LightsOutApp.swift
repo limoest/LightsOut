@@ -12,6 +12,10 @@ private enum AppMotion {
 @main
 struct LightsOutApp: App {
     @State private var store = AppStore()
+    /// Finder/Dock open events arrive one URL per call; coalesce a short
+    /// burst (multi-select "Open With") into one episode list.
+    @State private var pendingOpenURLs: [URL] = []
+    @State private var pendingOpenTask: Task<Void, Never>?
 
     private var isPlaying: Bool { store.activePlayback != nil }
     private var hasOverlay: Bool { store.isSearchPresented || store.selectedMediaDetail != nil }
@@ -20,12 +24,18 @@ struct LightsOutApp: App {
     private var tabSwitchDisabled: Bool { isPlaying || hasOverlay }
 
     var body: some Scene {
-        WindowGroup("关灯") {
+        // Single Window scene (not WindowGroup): the whole app shares one
+        // AppStore, so a second window would fight over playback/search/tab
+        // state. A singleton window makes that impossible by construction.
+        Window("关灯", id: "main") {
             ContentView()
                 .environment(store)
-                .frame(minWidth: 960, minHeight: 650)
+                .frame(minWidth: 840, minHeight: 600)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     store.flushSaveImmediately()
+                }
+                .onOpenURL { url in
+                    handleOpenURL(url)
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -77,11 +87,60 @@ struct LightsOutApp: App {
         let panel = NSOpenPanel()
         panel.title = "打开本地视频"
         panel.allowedContentTypes = [.movie, .video, .mpeg4Movie, .quickTimeMovie]
+            + ["mkv", "webm", "avi", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg"]
+                .compactMap { UTType(filenameExtension: $0) }
         panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        // Natural filename order (EP2 before EP10) becomes the episode order;
-        // the player's auto-next walks this list.
-        let urls = panel.urls.sorted {
+        LocalVideoOpener.open(urls: panel.urls, store: store)
+    }
+
+    /// Finder "Open With", Dock drops and double-clicks land here, one URL
+    /// per call. Buffer briefly so a multi-file open becomes one episode
+    /// list instead of each file replacing the previous playback.
+    @MainActor
+    private func handleOpenURL(_ url: URL) {
+        pendingOpenURLs.append(url)
+        pendingOpenTask?.cancel()
+        pendingOpenTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            let urls = pendingOpenURLs
+            pendingOpenURLs = []
+            LocalVideoOpener.open(urls: urls, store: store)
+        }
+    }
+}
+
+/// Shared entry point for every local-video route: ⌘O panel, Finder/Dock
+/// open events and drag-and-drop onto the window. Filters unsupported
+/// files (with a toast), sorts naturally (EP2 before EP10) into an
+/// episode list and starts playback with resume.
+enum LocalVideoOpener {
+    static let supportedExtensions: Set<String> = [
+        "mp4", "mkv", "mov", "avi", "webm", "ts", "m2ts",
+        "m4v", "flv", "wmv", "mpg", "mpeg",
+    ]
+
+    static func isSupported(_ url: URL) -> Bool {
+        url.isFileURL && supportedExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    @MainActor
+    @discardableResult
+    static func open(urls inputURLs: [URL], store: AppStore) -> Bool {
+        let supported = inputURLs.filter(isSupported)
+        guard !supported.isEmpty else {
+            store.showToast("不支持的文件类型，仅支持 mp4 / mkv / mov / avi / webm 等视频文件", isError: true)
+            return false
+        }
+        let ignoredCount = inputURLs.count - supported.count
+        // Keep security-scoped access for the whole playback; the app is
+        // not sandboxed today, but Finder-opened files stay readable if
+        // that ever changes. Intentionally never balanced with stop.
+        for url in supported {
+            _ = url.startAccessingSecurityScopedResource()
+        }
+        let urls = supported.sorted {
             $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
         }
         let url = urls[0]
@@ -124,6 +183,10 @@ struct LightsOutApp: App {
             paletteSeed: PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(fileName) % UInt64(PaletteSeed.cinemaPresets.count))]
         )
         let resume = store.resumePosition(for: item.id, episodeID: ep.id)
+        // Finder/Dock/drop opens can land while search or detail is up;
+        // clear overlays so playback is never hidden underneath them.
+        store.isSearchPresented = false
+        store.selectedMediaDetail = nil
         withAnimation(AppMotion.overlay) {
             store.activePlayback = PlaybackSession(
                 item: item,
@@ -136,5 +199,9 @@ struct LightsOutApp: App {
                 localFileURL: url
             )
         }
+        if ignoredCount > 0 {
+            store.showToast("已打开 \(urls.count) 个视频，忽略 \(ignoredCount) 个不支持的文件")
+        }
+        return true
     }
 }

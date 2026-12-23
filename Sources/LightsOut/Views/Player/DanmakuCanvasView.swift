@@ -198,6 +198,12 @@ struct DanmakuCanvasView: View {
         let startIdx = firstIndex(atOrAfter: simulationStart)
         guard startIdx < comments.count else { return output }
 
+        // Blocked words (Settings → 弹幕): hidden comments never enter
+        // lane allocation, so they don't reserve space either.
+        let blocked = config.blockedWords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+
         var scrollLanes = [ScrollLaneState?](repeating: nil, count: laneCount)
         var scrollLaneActiveCounts = [Int](repeating: 0, count: laneCount)
         let topLaneCount = min(laneCount, 4)
@@ -207,6 +213,10 @@ struct DanmakuCanvasView: View {
         for idx in startIdx..<comments.count {
             let comment = comments[idx]
             if comment.timeSeconds > time { break }
+            if !blocked.isEmpty {
+                let lowered = comment.text.lowercased()
+                if blocked.contains(where: { lowered.contains($0) }) { continue }
+            }
 
             let elapsed = time - comment.timeSeconds
             let estimatedWidth = estimatedTextWidth(comment.text)
