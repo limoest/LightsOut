@@ -475,9 +475,12 @@ actor QuarkClient {
     /// and the real switch share one in-flight request, and a switch
     /// within the TTL returns instantly. Failures are never cached.
     func resolvePlayableResolutions(fileID: String, preferHighest: Bool, cookie: String) async throws -> [PlayableResolution] {
-        let key = "\(fileID)|\(preferHighest)"
-        if let cached = resolutionCache[key], cached.expiresAt > Date() {
-            return cached.resolutions
+        let key = Self.resolutionCacheKey(fileID: fileID, preferHighest: preferHighest, cookie: cookie)
+        if let cached = resolutionCache[key] {
+            if cached.expiresAt > Date() {
+                return cached.resolutions
+            }
+            resolutionCache[key] = nil
         }
         if let inFlight = resolutionInFlight[key] {
             return try await inFlight.value
@@ -504,16 +507,26 @@ actor QuarkClient {
         }
     }
 
-    /// Fire-and-forget warm-up for the next episode. Errors are logged
-    /// by the resolve path and swallowed here; the real switch retries.
-    func prefetchPlayableResolutions(fileID: String, preferHighest: Bool, cookie: String) {
-        let key = "\(fileID)|\(preferHighest)"
-        guard resolutionCache[key] == nil, resolutionInFlight[key] == nil else { return }
-        Task { [self] in
-            _ = try? await resolvePlayableResolutions(
+    /// Warm-up for the next episode. Returns whether the cache is now
+    /// warm so the caller can allow a retry after a failure. An expired
+    /// entry counts as absent: resolve ignores and replaces it.
+    @discardableResult
+    func prefetchPlayableResolutions(fileID: String, preferHighest: Bool, cookie: String) async -> Bool {
+        do {
+            _ = try await resolvePlayableResolutions(
                 fileID: fileID, preferHighest: preferHighest, cookie: cookie
             )
+            return true
+        } catch {
+            return false
         }
+    }
+
+    /// Cache identity includes a hash of the account cookie (never the
+    /// cookie itself) so switching accounts can't reuse resolutions or
+    /// request headers minted under the previous login.
+    private static func resolutionCacheKey(fileID: String, preferHighest: Bool, cookie: String) -> String {
+        "\(fileID)|\(preferHighest)|\(StableID.hexDigest(cookie))"
     }
 
     private func resolvePlayableResolutionsUncached(fileID: String, preferHighest: Bool, cookie: String) async throws -> [PlayableResolution] {

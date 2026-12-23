@@ -144,6 +144,11 @@ struct ContentView: View {
                         store.activePlayback = nil
                     }
                 }
+                // A new session (e.g. opening another file from Finder while
+                // playing) must rebuild the player; without this the @State
+                // session inside keeps showing the old video. Episode
+                // switches mutate the same session id, so they don't rebuild.
+                .id(session.id)
                 .transition(.opacity)
                 .zIndex(40)
             }

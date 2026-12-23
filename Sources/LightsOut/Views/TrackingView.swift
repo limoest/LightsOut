@@ -472,6 +472,11 @@ struct TrackingView: View {
             isSelectingHistory = false
             selectedHistoryIDs.removeAll()
         }
+        .onChange(of: favoriteKindFilter) { _, _ in
+            // Hidden selections must not survive a kind switch: batch
+            // unfavorite would otherwise delete items the user can't see.
+            selectedFavoriteIDs.removeAll()
+        }
     }
 
     /// Badge counts in a single pass over the entries — no sorting,

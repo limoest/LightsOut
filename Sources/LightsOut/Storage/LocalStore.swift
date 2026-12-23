@@ -550,8 +550,12 @@ final class AppStore {
         positionSeconds: Double,
         durationSeconds: Double
     ) {
+        // Trigger by remaining time, not just progress: the resolution
+        // cache TTL is 10 minutes, so prefetching a long episode at 75%
+        // (still >10 minutes from the end) would expire before the switch.
         guard durationSeconds > 0,
-              positionSeconds / durationSeconds >= 0.75,
+              positionSeconds / durationSeconds >= 0.5,
+              durationSeconds - positionSeconds <= 8 * 60,
               let episode,
               let line = item.sourceLines.first(where: { $0.id == sourceLineID })
                 ?? item.sourceLines.first(where: { $0.episodes.contains(where: { $0.id == episode.id }) }),
@@ -565,13 +569,19 @@ final class AppStore {
             prefetchedEpisodeIDs.removeAll()
         }
         prefetchedEpisodeIDs.insert(next.id)
+        let nextID = next.id
         let preferHighest = settings.preferHighestQuality
         Task {
-            await QuarkClient.shared.prefetchPlayableResolutions(
+            let warmed = await QuarkClient.shared.prefetchPlayableResolutions(
                 fileID: fileID,
                 preferHighest: preferHighest,
                 cookie: cookie
             )
+            if !warmed {
+                // Let a later progress tick retry instead of giving up
+                // for the whole session after one network hiccup.
+                prefetchedEpisodeIDs.remove(nextID)
+            }
         }
     }
 

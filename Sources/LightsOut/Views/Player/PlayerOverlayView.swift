@@ -62,6 +62,10 @@ struct PlayerOverlayView: View {
     /// superseded player item compare against this and ignore themselves, so a
     /// queued readyToPlay/failed from an old resolution can't hijack the new one.
     @State private var loadGeneration: Int = 0
+    /// Set first thing in teardown. Queued time-observer / Now Playing
+    /// callbacks check this so they can't resurrect Control Centre info
+    /// (or touch playback state) after the player has closed.
+    @State private var isTornDown: Bool = false
     @State private var activeDanmakuSource: (name: String, serverURL: String, appID: String, appSecret: String)?
     @FocusState private var isPlayerFocused: Bool
 
@@ -347,6 +351,7 @@ struct PlayerOverlayView: View {
         .onChange(of: danmakuEnabled) { _, newValue in if preferencesRestored { storedDanmakuEnabled = newValue ? 1 : 0 } }
         .onChange(of: subtitleEnabled) { _, newValue in if preferencesRestored { storedSubtitleEnabled = newValue ? 1 : 0 } } 
         .onAppear {
+            isTornDown = false
             // Last-used preferences win over settings defaults once stored.
             danmakuEnabled = storedDanmakuEnabled >= 0
                 ? storedDanmakuEnabled == 1
@@ -377,6 +382,9 @@ struct PlayerOverlayView: View {
             installFullScreenObservers()
             setupTimeObserver()
             loadCurrentResolution(startAt: session.resumeSeconds)
+            // Write back the preferred-resolution choice made above so a
+            // window close/reopen keeps it.
+            syncSessionToStore()
             revealControls()
             isPlayerFocused = true
             DispatchQueue.main.async { preferencesRestored = true }
@@ -1166,6 +1174,7 @@ struct PlayerOverlayView: View {
             queue: .main
         ) { time in
             Task { @MainActor in
+                guard !isTornDown else { return }
                 // Stats (speed/bitrate/resolution) only matter while buffering
                 // or while the chrome is up; sample at most once a second.
                 if isBuffering || controlsVisible,
@@ -1364,6 +1373,10 @@ struct PlayerOverlayView: View {
             failedResolutionIDs.removeAll()
             session.resumeSeconds = resume
             session.savedFileIDsToClean = newTempIDs
+            // Keep the store's session in step: closing and reopening the
+            // window rebuilds this view from store.activePlayback, which
+            // must point at the new episode, not the one first opened.
+            syncSessionToStore()
             currentTime = 0
             duration = 0
             lastSaveTick = 0
@@ -1478,7 +1491,10 @@ struct PlayerOverlayView: View {
     }
 
     private func saveProgress() {
-        guard currentTime > 2 else { return }
+        guard currentTime > 2 else {
+            syncSessionToStore()
+            return
+        }
         store.recordProgress(
             item: session.item,
             sourceLineID: session.sourceLine?.id,
@@ -1486,6 +1502,25 @@ struct PlayerOverlayView: View {
             positionSeconds: currentTime,
             durationSeconds: duration
         )
+        // resumePosition applies the finished/near-start rules, so a
+        // reopened window restarts finished items instead of landing on
+        // the final seconds.
+        syncSessionToStore(
+            resumeSeconds: store.resumePosition(for: session.item.id, episodeID: session.episode?.id)
+        )
+    }
+
+    /// Mirror the player's local session back into the store (same id, so
+    /// the view identity in ContentView is unchanged and nothing rebuilds).
+    /// Without this, episode switches and progress only lived in @State and
+    /// a window close/reopen fell back to the originally opened episode.
+    private func syncSessionToStore(resumeSeconds: Double? = nil) {
+        guard store.activePlayback?.id == session.id else { return }
+        var updated = session
+        if let resumeSeconds {
+            updated.resumeSeconds = resumeSeconds
+        }
+        store.activePlayback = updated
     }
 
     private func closePlayer() {
@@ -1506,10 +1541,16 @@ struct PlayerOverlayView: View {
     }
 
     private func teardown() {
-        // Invalidate any already-queued item callbacks so they can't restart
-        // playback after the player has been closed.
+        // Invalidate first: queued time-observer / item callbacks check
+        // isTornDown and the generations, so nothing can write Now Playing
+        // info back after clear() below.
+        isTornDown = true
         loadGeneration += 1
         hudGeneration += 1
+        if let observer = timeObserver {
+            player.removeTimeObserver(observer)
+            timeObserver = nil
+        }
         setCursorHidden(false)
         singleTapTask?.cancel()
         pipController.stopIfActive()
@@ -1530,10 +1571,6 @@ struct PlayerOverlayView: View {
         bufferEmptyObs = nil
         bufferKeepUpObs?.invalidate()
         bufferKeepUpObs = nil
-        if let observer = timeObserver {
-            player.removeTimeObserver(observer)
-            timeObserver = nil
-        }
         player.pause()
     }
 
@@ -1599,6 +1636,7 @@ struct PlayerOverlayView: View {
     }
 
     private func updateNowPlaying() {
+        guard !isTornDown else { return }
         nowPlaying.update(
             title: session.item.title,
             episodeTitle: session.episode?.title,

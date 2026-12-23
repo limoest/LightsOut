@@ -1619,8 +1619,10 @@ struct SettingsView: View {
         let state: PersistedState
         let secrets: [String: String]
         var summary: String {
-            let secretText = secrets.isEmpty ? "不含密钥" : "含 \(secrets.count) 项凭证与密钥"
-            return "将覆盖当前数据：\(state.settings.searchSources.count) 个搜索源、\(state.favorites.count) 条收藏、\(state.watchHistory.count) 条历史，\(secretText)。导入后建议重启关灯。"
+            let secretText = secrets.isEmpty
+                ? "不含密钥，本机已有凭证保留不变"
+                : "含 \(secrets.count) 项凭证与密钥，将合并写入（备份中没有的保留本机）"
+            return "设置与记录将覆盖当前数据：\(state.settings.searchSources.count) 个搜索源、\(state.favorites.count) 条收藏、\(state.watchHistory.count) 条历史；\(secretText)。导入后建议重启关灯。"
         }
     }
 
@@ -1648,8 +1650,27 @@ struct SettingsView: View {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
-            try encoder.encode(backup).write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            // The backup contains plain-text secrets: create the temp file
+            // owner-only (0600) before any content lands, then swap it in,
+            // so there is never a world-readable window.
+            let data = try encoder.encode(backup)
+            let fileManager = FileManager.default
+            let tempURL = url.deletingLastPathComponent()
+                .appendingPathComponent(".lightsout-backup-\(UUID().uuidString).tmp")
+            guard fileManager.createFile(
+                atPath: tempURL.path, contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            ) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            do {
+                try data.write(to: tempURL)
+                _ = try fileManager.replaceItemAt(url, withItemAt: tempURL)
+            } catch {
+                try? fileManager.removeItem(at: tempURL)
+                throw error
+            }
+            try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             AppLog.record(.settings, .warning, "用户导出了数据备份（含密钥）")
             store.showToast("备份已导出，请妥善保管（含密钥）")
         } catch {
@@ -1671,13 +1692,18 @@ struct SettingsView: View {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if let backup = try? decoder.decode(ConfigBackupFile.self, from: data) {
-                guard backup.formatVersion >= 1 else {
+                // Accept only versions this build understands (1...1);
+                // a future format must not be silently half-applied.
+                guard (1...1).contains(backup.formatVersion) else {
                     store.showToast("备份格式版本不受支持", isError: true)
                     return
                 }
                 pendingImport = PendingConfigImport(state: backup.state, secrets: backup.secrets)
-            } else if let state = try? decoder.decode(PersistedState.self, from: data) {
-                // Bare state.json from Application Support also imports.
+            } else if let state = (try? decoder.decode(PersistedState.self, from: data))
+                ?? (try? JSONDecoder().decode(PersistedState.self, from: data)) {
+                // Bare state.json from Application Support also imports; it
+                // is written with the default (numeric) date strategy, so
+                // retry with a default decoder after the ISO8601 one fails.
                 pendingImport = PendingConfigImport(state: state, secrets: [:])
             } else {
                 store.showToast("认不出这个文件，不是关灯的备份 JSON", isError: true)
