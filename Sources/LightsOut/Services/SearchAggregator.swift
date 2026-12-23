@@ -97,8 +97,8 @@ nonisolated struct SearchAggregator {
         // Title/year relevance dominates; provider and quality only break
         // ties between equally relevant results.
         let ranked = deduped.sorted { lhs, rhs in
-            let lScore = score(lhs, keyword: keyword)
-            let rScore = score(rhs, keyword: keyword)
+            let lScore = Self.score(lhs, keyword: keyword)
+            let rScore = Self.score(rhs, keyword: keyword)
             if lScore != rScore { return lScore > rScore }
             return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
         }
