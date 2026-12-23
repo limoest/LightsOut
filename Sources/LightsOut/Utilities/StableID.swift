@@ -46,6 +46,11 @@ enum StableID {
     /// 由多个字段组合生成稳定 ID。字段间用单元分隔符连接，
     /// 避免不同字段划分拼出同一字符串导致 ID 冲突。
     static func stableID(prefix: String, components: [String]) -> String {
-        stableID(prefix: prefix, value: components.joined(separator: "\u{1F}"))
+        // Length-prefix each field so [] and [""] (and any repartitioning
+        // of the same characters) cannot collide.
+        let encoded = "\(components.count)" + components
+            .map { "\u{1F}\($0.utf8.count):\($0)" }
+            .joined()
+        return stableID(prefix: prefix, value: encoded)
     }
 }
