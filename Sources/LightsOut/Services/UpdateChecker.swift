@@ -17,6 +17,63 @@ nonisolated struct GitHubReleaseInfo: Sendable, Hashable, Identifiable {
         }
         return URL(string: htmlURL)
     }
+
+    var releasePageURL: URL? {
+        URL(string: htmlURL)
+    }
+
+    /// Release notes as readable plain text: Markdown structure is kept
+    /// (headings, lists), but images, badges, HTML tags and link syntax
+    /// are stripped so the notes sheet never shows raw markup noise.
+    var displayNotes: String {
+        Self.plainTextNotes(fromMarkdown: body)
+    }
+
+    /// "2026-12-23T15:50:07Z" -> "2026年12月23日"; nil when unknown.
+    var publishedDateText: String? {
+        guard let publishedAtText else { return nil }
+        let parser = ISO8601DateFormatter()
+        guard let date = parser.date(from: publishedAtText) else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月d日"
+        return formatter.string(from: date)
+    }
+
+    static func plainTextNotes(fromMarkdown markdown: String) -> String {
+        var text = markdown
+        let replacements: [(pattern: String, template: String)] = [
+            // Images / badges carry no information in plain text.
+            (#"!\[[^\]]*\]\([^)]*\)"#, ""),
+            // [label](url) -> label
+            (#"\[([^\]]+)\]\([^)]*\)"#, "$1"),
+            // HTML tags
+            (#"<[^>]+>"#, ""),
+            // Heading markers, keep the heading text
+            (#"(?m)^#{1,6}\s+"#, ""),
+            // Bold / italic markers
+            (#"\*\*([^*]+)\*\*"#, "$1"),
+            (#"__([^_]+)__"#, "$1"),
+            // Inline code ticks
+            (#"`([^`]+)`"#, "$1"),
+            // Horizontal rules
+            (#"(?m)^\s*(-{3,}|\*{3,})\s*$"#, ""),
+        ]
+        for (pattern, template) in replacements {
+            text = text.replacingOccurrences(
+                of: pattern,
+                with: template,
+                options: .regularExpression
+            )
+        }
+        // Collapse the blank-line runs left behind by stripped markup.
+        text = text.replacingOccurrences(
+            of: #"\n{3,}"#,
+            with: "\n\n",
+            options: .regularExpression
+        )
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 enum UpdateCheckOutcome: Sendable, Equatable {

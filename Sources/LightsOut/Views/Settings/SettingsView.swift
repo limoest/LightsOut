@@ -664,6 +664,47 @@ struct SettingsView: View {
                         .fixedSize()
                     }
                     Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(title: "主题强调色", subtitle: "按钮、徽章与高亮的点缀色，切换立即生效") {
+                        HStack(spacing: 10) {
+                            ForEach(AccentTheme.allCases) { theme in
+                                let selected = store.settings.accentTheme == theme
+                                Button {
+                                    withAnimation(LightsOutMotion.crisp) {
+                                        store.settings.accentTheme = theme
+                                        AccentThemeStore.shared.current = theme
+                                    }
+                                } label: {
+                                    Circle()
+                                        .fill(LightsOutTheme.accentColor(for: theme))
+                                        .frame(width: 22, height: 22)
+                                        .overlay {
+                                            if selected {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                                    .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                                            }
+                                        }
+                                        .overlay(
+                                            Circle().strokeBorder(
+                                                selected ? LightsOutTheme.primaryText(for: scheme).opacity(0.55) : LightsOutTheme.cardBorder(for: scheme),
+                                                lineWidth: selected ? 2 : 0.7
+                                            )
+                                            .padding(selected ? -3.5 : 0)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help(theme.displayName)
+                                .accessibilityLabel("主题强调色：\(theme.displayName)")
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                            Text(store.settings.accentTheme.displayName)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                .frame(width: 44, alignment: .leading)
+                        }
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
                     settingRow(
                         title: "底栏玻璃不透明度",
                         subtitle: "向左更通透，向右更实底易读（拖动时可直接看底部效果）"
@@ -835,7 +876,7 @@ struct SettingsView: View {
                     Divider().opacity(0.4).padding(.horizontal, 16)
                     settingRow(
                         title: "图片缓存",
-                        subtitle: "海报磁盘缓存占用 \(cacheUsageText)。清理后海报会重新下载；内存缓存重启后自动释放。"
+                        subtitle: "海报磁盘缓存占用 \(cacheUsageText)。清理会同时释放内存中的海报与模糊图缓存，清理后海报会重新下载。"
                     ) {
                         Button(isClearingCache ? "清理中…" : "清理缓存") {
                             Task { await clearImageCache() }
@@ -892,7 +933,13 @@ struct SettingsView: View {
             await backfillDoubanAvatarIfNeeded()
         }
         .task {
+            // Keep the live accent in step with the synced setting
+            // (e.g. after an iCloud restore on another Mac).
+            AccentThemeStore.shared.current = store.settings.accentTheme
             await refreshCacheUsage()
+        }
+        .onChange(of: store.settings.accentTheme) { _, newValue in
+            AccentThemeStore.shared.current = newValue
         }
         .alert("导出备份？", isPresented: $showExportBackupConfirm) {
             Button("导出（含密钥）", role: .destructive) {
@@ -1523,9 +1570,9 @@ struct SettingsView: View {
     private func clearImageCache() async {
         isClearingCache = true
         defer { isClearingCache = false }
-        // Disk side only: the in-memory poster NSCache lives privately in
-        // GlassTheme with no clear interface; it is bounded (256 MB) and
-        // released on restart.
+        // Memory side first (decoded posters + pre-blurred variants),
+        // then the disk side below.
+        PosterArtworkCache.clearMemoryCache()
         await Task.detached(priority: .utility) {
             URLCache.shared.removeAllCachedResponses()
             for dir in Self.appCacheDirectories {

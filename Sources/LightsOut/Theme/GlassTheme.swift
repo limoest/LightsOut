@@ -1,5 +1,6 @@
 import AppKit
 import CoreImage
+import Observation
 import CoreImage.CIFilterBuiltins
 import ImageIO
 import SwiftUI
@@ -35,6 +36,16 @@ private final class RemoteImageCache {
 
     func store(_ image: NSImage, for urlString: String) {
         cache.setObject(image, forKey: urlString as NSString, cost: Self.cost(of: image))
+    }
+
+    /// Drops every decoded poster/backdrop and pre-blurred variant, and
+    /// cancels downloads still in flight so they cannot refill the cache
+    /// right after a manual clear. Visible artwork re-fetches on demand.
+    func clearAll() {
+        cache.removeAllObjects()
+        blurredCache.removeAllObjects()
+        for task in inFlight.values { task.cancel() }
+        inFlight.removeAll()
     }
 
     /// Downloads (or returns the cached / already in-flight) image for a URL.
@@ -109,6 +120,15 @@ private final class RemoteImageCache {
             return nil
         }
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+}
+
+/// Public handle for the in-memory artwork caches, so Settings can clear
+/// memory and disk together instead of telling the user to restart.
+enum PosterArtworkCache {
+    @MainActor
+    static func clearMemoryCache() {
+        RemoteImageCache.shared.clearAll()
     }
 }
 
@@ -363,14 +383,112 @@ struct PressScaleButtonStyle: ButtonStyle {
     }
 }
 
+/// One accent theme's colours. `bright` is the text-safe variant on the
+/// dark canvas and `deep` the text-safe variant on the light canvas;
+/// both clear 4.5:1 for small text (verified numerically). `accent`
+/// itself is for fills, rings and large elements, as before.
+struct AccentPalette {
+    let accent: Color
+    let bright: Color
+    let deep: Color
+    let gradientEnd: Color
+}
+
+extension AccentTheme {
+    var palette: AccentPalette {
+        switch self {
+        case .warmOrange:
+            // Warm cinema amber (echoes dimming warm light in "关灯")
+            AccentPalette(
+                accent: Color(red: 0.96, green: 0.62, blue: 0.14),
+                bright: Color(red: 1.0, green: 0.74, blue: 0.30),
+                deep: Color(red: 0.62, green: 0.27, blue: 0.01),
+                gradientEnd: Color(red: 0.92, green: 0.46, blue: 0.12)
+            )
+        case .tealBlue:
+            AccentPalette(
+                accent: Color(red: 0.10, green: 0.55, blue: 0.75),
+                bright: Color(red: 0.35, green: 0.78, blue: 0.95),
+                deep: Color(red: 0.02, green: 0.32, blue: 0.52),
+                gradientEnd: Color(red: 0.05, green: 0.42, blue: 0.68)
+            )
+        case .violet:
+            AccentPalette(
+                accent: Color(red: 0.52, green: 0.36, blue: 0.92),
+                bright: Color(red: 0.72, green: 0.60, blue: 1.0),
+                deep: Color(red: 0.34, green: 0.20, blue: 0.68),
+                gradientEnd: Color(red: 0.42, green: 0.26, blue: 0.82)
+            )
+        case .green:
+            AccentPalette(
+                accent: Color(red: 0.16, green: 0.62, blue: 0.36),
+                bright: Color(red: 0.40, green: 0.85, blue: 0.55),
+                deep: Color(red: 0.05, green: 0.38, blue: 0.20),
+                gradientEnd: Color(red: 0.08, green: 0.50, blue: 0.30)
+            )
+        case .pink:
+            AccentPalette(
+                accent: Color(red: 0.92, green: 0.36, blue: 0.55),
+                bright: Color(red: 1.0, green: 0.58, blue: 0.72),
+                deep: Color(red: 0.62, green: 0.14, blue: 0.32),
+                gradientEnd: Color(red: 0.82, green: 0.24, blue: 0.46)
+            )
+        }
+    }
+}
+
+/// Live accent-theme selection. `LightsOutTheme.accent` and friends read
+/// through here during view-body evaluation, so @Observable tracking
+/// re-renders every accent call site the moment the theme changes —
+/// no restart, no call-site changes. The choice is mirrored to
+/// UserDefaults for instant availability at launch; the synced source
+/// of truth is `AppSettings.accentTheme`, which Settings keeps in step.
+@Observable
+final class AccentThemeStore: @unchecked Sendable {
+    static let shared = AccentThemeStore()
+    private static let defaultsKey = "accentTheme"
+
+    private let lock = NSLock()
+    private var stored: AccentTheme
+    /// Bumped on every change; reading it registers observation.
+    private(set) var revision = 0
+
+    private init() {
+        let raw = UserDefaults.standard.string(forKey: Self.defaultsKey)
+        stored = raw.flatMap(AccentTheme.init(rawValue:)) ?? .warmOrange
+    }
+
+    var current: AccentTheme {
+        get {
+            _ = revision
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+        set {
+            lock.lock()
+            let changed = stored != newValue
+            stored = newValue
+            lock.unlock()
+            UserDefaults.standard.set(newValue.rawValue, forKey: Self.defaultsKey)
+            if changed { revision += 1 }
+        }
+    }
+}
+
 enum LightsOutTheme {
-    /// Warm cinema amber accent (echoes dimming warm light in "关灯")
-    static let accent = Color(red: 0.96, green: 0.62, blue: 0.14)
-    static let accentBright = Color(red: 1.0, green: 0.74, blue: 0.30)
-    /// Deep burnt orange for accent-coloured *text* on light backgrounds.
+    static var accent: Color { AccentThemeStore.shared.current.palette.accent }
+    static var accentBright: Color { AccentThemeStore.shared.current.palette.bright }
+    /// Deep variant for accent-coloured *text* on light backgrounds.
     /// `accent`/`accentBright` as text on the light canvas is ~1.4-2:1;
-    /// this variant clears 4.5:1 for small text while staying on-brand.
-    static let accentDeep = Color(red: 0.62, green: 0.27, blue: 0.01)
+    /// this variant clears 4.5:1 for small text in every theme.
+    static var accentDeep: Color { AccentThemeStore.shared.current.palette.deep }
+
+    /// Fill colour for a specific theme (Settings colour-dot picker),
+    /// independent of the currently selected theme.
+    static func accentColor(for theme: AccentTheme) -> Color {
+        theme.palette.accent
+    }
 
     /// Accent colour safe to use as text in the given scheme.
     static func accentText(for scheme: ColorScheme) -> Color {
@@ -430,7 +548,7 @@ enum LightsOutTheme {
 
     static func accentGradient() -> LinearGradient {
         LinearGradient(
-            colors: [accentBright, Color(red: 0.92, green: 0.46, blue: 0.12)],
+            colors: [accentBright, AccentThemeStore.shared.current.palette.gradientEnd],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )

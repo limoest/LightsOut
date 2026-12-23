@@ -230,7 +230,7 @@ struct DanmakuCanvasView: View {
                 var chosenLane: Int?
                 for lane in 0..<laneCount {
                     if isOnScreen && scrollLaneActiveCounts[lane] >= perLaneCap { continue }
-                    let required = requiredEntryTime(
+                    let required = Self.requiredEntryTime(
                         after: scrollLanes[lane],
                         followerSpeed: speed,
                         canvasWidth: canvasSize.width

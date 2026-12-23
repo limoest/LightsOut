@@ -221,8 +221,32 @@ struct QuarkAccountProfile: Hashable, Codable, Sendable {
     }
 }
 
+/// Selectable accent colour themes. The palette itself lives in
+/// GlassTheme (`AccentTheme.palette`); this enum is only the persisted
+/// choice, so old saved data without the field decodes as warm orange.
+enum AccentTheme: String, CaseIterable, Identifiable, Codable, Sendable {
+    case warmOrange
+    case tealBlue
+    case violet
+    case green
+    case pink
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .warmOrange: "暖橙"
+        case .tealBlue: "青蓝"
+        case .violet: "紫罗兰"
+        case .green: "森绿"
+        case .pink: "樱粉"
+        }
+    }
+}
+
 struct AppSettings: Hashable, Codable, Sendable {
     var appearance: AppearanceMode = .system
+    var accentTheme: AccentTheme = .warmOrange
     var glassBarOpacity: Double = 0.72
     var selectedDriveProvider: CloudDriveProvider = .quark
     var preferHighestQuality: Bool = true
@@ -248,6 +272,7 @@ struct AppSettings: Hashable, Codable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         appearance = try c.decodeIfPresent(AppearanceMode.self, forKey: .appearance) ?? .system
+        accentTheme = try c.decodeIfPresent(AccentTheme.self, forKey: .accentTheme) ?? .warmOrange
         glassBarOpacity = try c.decodeIfPresent(Double.self, forKey: .glassBarOpacity) ?? 0.72
         selectedDriveProvider = try c.decodeIfPresent(CloudDriveProvider.self, forKey: .selectedDriveProvider) ?? .quark
         preferHighestQuality = try c.decodeIfPresent(Bool.self, forKey: .preferHighestQuality) ?? true

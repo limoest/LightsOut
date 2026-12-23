@@ -70,6 +70,20 @@ struct ContentView: View {
                 .animation(overlayFade, value: hasOverlay)
             }
 
+            // Restrained update banner: appears at most once per version,
+            // floats above the bottom bar, never over playback or overlays.
+            if store.isUpdateBannerPresented,
+               let release = store.availableUpdate,
+               store.activePlayback == nil,
+               !hasOverlay {
+                updateBanner(release: release)
+                    .padding(.bottom, 96)
+                    .transition(
+                        .opacity.combined(with: reduceMotion ? .identity : .offset(y: 12))
+                    )
+                    .zIndex(18)
+            }
+
             // Dark scrim behind overlays; replaces the old live full-window blur.
             Color.black.opacity(hasOverlay && store.activePlayback == nil ? (scheme == .dark ? 0.42 : 0.32) : 0.0)
                 .ignoresSafeArea()
@@ -187,6 +201,7 @@ struct ContentView: View {
             .zIndex(60)
         }
         .animation(.easeInOut(duration: 0.18), value: isDropTargeted)
+        .animation(overlayFade, value: store.isUpdateBannerPresented)
         .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
@@ -225,30 +240,62 @@ struct ContentView: View {
                 store.markOnboardingSeen()
             }
         }
-        .alert(
-            "发现新版本 v\(store.availableUpdate?.version ?? "")",
-            isPresented: Binding(
-                get: { store.availableUpdate != nil },
-                set: { if !$0 { store.availableUpdate = nil } }
-            ),
-            presenting: store.availableUpdate
-        ) { release in
-            Button("前往下载") {
-                if let url = release.bestDownloadURL {
-                    NSWorkspace.shared.open(url)
+        .sheet(isPresented: $bindableStore.isUpdateNotesPresented) {
+            if let release = store.availableUpdate {
+                UpdateNotesSheet(release: release, scheme: scheme) {
+                    store.isUpdateNotesPresented = false
+                } onSkip: {
+                    store.skipAvailableUpdate()
                 }
-                store.availableUpdate = nil
-            }
-            Button("稍后", role: .cancel) {
-                store.availableUpdate = nil
-            }
-        } message: { release in
-            if release.body.isEmpty {
-                Text("当前版本 v\(AppVersionInfo.currentVersion)，可前往 GitHub 下载最新安装包。")
-            } else {
-                Text(String(release.body.prefix(320)))
             }
         }
+    }
+
+    /// Compact glass banner above the bottom bar. 查看更新 opens the
+    /// full release notes; the x dismisses it for this version.
+    @ViewBuilder
+    private func updateBanner(release: GitHubReleaseInfo) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 17))
+                .foregroundStyle(LightsOutTheme.accentBright)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("新版本 v\(release.version) 可用")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                Text("当前 v\(AppVersionInfo.currentVersion)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            Button("查看更新") {
+                store.isUpdateNotesPresented = true
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(LightsOutTheme.accentBright)
+            .help("查看 v\(release.version) 的更新日志")
+            Button {
+                withAnimation(overlayFade) {
+                    store.dismissUpdateBanner()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("稍后")
+            .accessibilityLabel("稍后提醒更新")
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
+        .padding(.vertical, 10)
+        .glassEffect(.regular, in: .capsule)
+        .shadow(color: .black.opacity(0.24), radius: 16, y: 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("新版本 v\(release.version) 可用")
     }
 
     @ViewBuilder
@@ -329,6 +376,90 @@ struct ContentView: View {
             NSEvent.removeMonitor(escMonitor)
             self.escMonitor = nil
         }
+    }
+}
+
+/// Release-notes sheet: full notes (plain-text rendered Markdown),
+/// download / Release-page actions, and 跳过此版本.
+private struct UpdateNotesSheet: View {
+    let release: GitHubReleaseInfo
+    let scheme: ColorScheme
+    let onClose: () -> Void
+    let onSkip: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 30))
+                    .foregroundStyle(LightsOutTheme.accentBright)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(release.name)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("关闭")
+                .accessibilityLabel("关闭更新日志")
+            }
+
+            ScrollView {
+                Text(notesText)
+                    .font(.system(size: 13))
+                    .lineSpacing(4)
+                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 320)
+
+            HStack(spacing: 10) {
+                Button("跳过此版本") {
+                    onSkip()
+                }
+                .help("不再主动提示 v\(release.version)，手动检查仍可看到")
+                Spacer()
+                Button("打开 Release 页面") {
+                    if let url = release.releasePageURL {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                Button("前往下载") {
+                    if let url = release.bestDownloadURL {
+                        NSWorkspace.shared.open(url)
+                    }
+                    onClose()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 520)
+    }
+
+    private var subtitle: String {
+        var parts = ["v\(release.version)", "当前 v\(AppVersionInfo.currentVersion)"]
+        if let date = release.publishedDateText {
+            parts.append(date + "发布")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var notesText: String {
+        release.displayNotes.isEmpty
+            ? "这个版本没有附带更新日志，可打开 Release 页面查看详情并下载最新安装包。"
+            : release.displayNotes
     }
 }
 

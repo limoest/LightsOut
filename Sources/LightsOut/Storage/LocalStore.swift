@@ -17,6 +17,13 @@ final class AppStore {
     var isSyncingICloud: Bool = false
     var isCheckingUpdate: Bool = false
     var availableUpdate: GitHubReleaseInfo?
+    /// Proactive update banner; shown at most once per version (see
+    /// `checkForUpdates`), never while the user is watching something.
+    var isUpdateBannerPresented: Bool = false
+    /// Expandable release-notes sheet, opened from the banner or by a
+    /// manual update check (manual checks always show it, even for a
+    /// skipped version).
+    var isUpdateNotesPresented: Bool = false
     var toastMessage: ToastItem?
 
     var settings: AppSettings {
@@ -146,6 +153,13 @@ final class AppStore {
         isOnboardingPresented = true
     }
 
+    // Update-prompt restraint: a version the user skipped is never
+    // proactively surfaced again, and the banner proactively appears at
+    // most once per version. A manual check bypasses both and always
+    // opens the release-notes sheet.
+    private static let skippedUpdateVersionKey = "skippedUpdateVersion"
+    private static let promptedUpdateVersionKey = "promptedUpdateVersion"
+
     func checkForUpdates(silent: Bool = false) async {
         guard !isCheckingUpdate else { return }
         isCheckingUpdate = true
@@ -153,7 +167,25 @@ final class AppStore {
         let outcome = await UpdateChecker().checkLatest()
         switch outcome {
         case let .updateAvailable(release):
-            availableUpdate = release
+            let defaults = UserDefaults.standard
+            if silent {
+                if defaults.string(forKey: Self.skippedUpdateVersionKey) == release.version {
+                    // Skipped version: stay completely quiet. A later manual
+                    // check re-fetches and shows it again.
+                    availableUpdate = nil
+                    isUpdateBannerPresented = false
+                } else {
+                    availableUpdate = release
+                    if defaults.string(forKey: Self.promptedUpdateVersionKey) != release.version {
+                        defaults.set(release.version, forKey: Self.promptedUpdateVersionKey)
+                        isUpdateBannerPresented = true
+                    }
+                }
+            } else {
+                availableUpdate = release
+                isUpdateBannerPresented = false
+                isUpdateNotesPresented = true
+            }
         case let .upToDate(current):
             if !silent {
                 showToast("已是最新版本 v\(current)")
@@ -167,6 +199,24 @@ final class AppStore {
                 showToast("检查更新失败：\(msg)", isError: true)
             }
         }
+    }
+
+    /// "稍后": hide the banner. The version was already recorded as
+    /// prompted, so it will not proactively appear again; the update
+    /// stays reachable through a manual check in Settings.
+    func dismissUpdateBanner() {
+        isUpdateBannerPresented = false
+    }
+
+    /// "跳过此版本": never proactively surface this version again.
+    /// Manual checks still show it.
+    func skipAvailableUpdate() {
+        if let version = availableUpdate?.version {
+            UserDefaults.standard.set(version, forKey: Self.skippedUpdateVersionKey)
+        }
+        isUpdateBannerPresented = false
+        isUpdateNotesPresented = false
+        availableUpdate = nil
     }
 
     func reloadSecretsFromKeychain() {
