@@ -191,9 +191,12 @@ struct PreBlurredArtworkView: View {
 /// coalescing and storage live in `RemoteImageCache`; this enum only does
 /// the network fetch + decode + downsampling.
 private enum RemoteImageFetcher {
-    /// Largest decoded dimension kept in memory. Covers full-width backdrops
-    /// on Retina while keeping poster walls from caching full-size originals.
-    private static let maxPixelSize = 1280
+    /// Largest decoded dimension kept in memory for posters. Full-width
+    /// Hero/detail backdrops (TMDB w1920) keep 1920 so they stay sharp on
+    /// Retina; everything else is capped at 1280 to bound poster-wall RAM.
+    private static func maxPixelSize(for raw: String) -> Int {
+        raw.contains("/w1920/") ? 1920 : 1280
+    }
 
     static func fetch(from raw: String) async -> NSImage? {
         await RemoteImageCache.shared.fetch(from: raw)
@@ -212,12 +215,12 @@ private enum RemoteImageFetcher {
               (response as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true else {
             return nil
         }
-        return downsampledImage(from: data)
+        return downsampledImage(from: data, maxPixelSize: maxPixelSize(for: raw))
     }
 
-    /// Decodes at display size instead of full resolution, so a w1280 TMDB
+    /// Decodes at display size instead of full resolution, so a large TMDB
     /// backdrop shown as a small poster doesn't sit in RAM at full size.
-    private static func downsampledImage(from data: Data) -> NSImage? {
+    private static func downsampledImage(from data: Data, maxPixelSize: Int) -> NSImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -236,6 +239,9 @@ private enum RemoteImageFetcher {
 struct CachedPosterImage: View {
     let urlString: String
     var fallbackURLString: String? = nil
+    /// Reports (loaded, failed) so callers can drop placeholder layers once
+    /// the real artwork is on screen, or show a titled placeholder on failure.
+    var onStateChange: ((Bool, Bool) -> Void)? = nil
     @State private var loadedImage: NSImage?
     /// Which request `loadedImage` belongs to; a previous poster is never
     /// shown for a new URL, even for one frame.
@@ -260,20 +266,27 @@ struct CachedPosterImage: View {
             if let cached = RemoteImageCache.shared.image(for: urlString) {
                 loadedImage = cached
                 loadedForURL = urlString
+                onStateChange?(true, false)
                 return
             }
             if let fb = fallbackURLString, let fbCached = RemoteImageCache.shared.image(for: fb) {
                 loadedImage = fbCached
                 loadedForURL = urlString
+                onStateChange?(true, false)
             }
             if let fetched = await RemoteImageFetcher.fetch(from: urlString) {
                 guard !Task.isCancelled else { return }
                 loadedImage = fetched
                 loadedForURL = urlString
+                onStateChange?(true, false)
             } else if let fb = fallbackURLString, fb != urlString, let fetchedFB = await RemoteImageFetcher.fetch(from: fb) {
                 guard !Task.isCancelled else { return }
                 loadedImage = fetchedFB
                 loadedForURL = urlString
+                onStateChange?(true, false)
+            } else if loadedForURL != urlString {
+                guard !Task.isCancelled else { return }
+                onStateChange?(false, true)
             }
         }
     }
@@ -303,12 +316,13 @@ enum LightsOutMotion {
 /// Immediate tactile press feedback button style (no click delay).
 struct PressScaleButtonStyle: ButtonStyle {
     var pressedScale: CGFloat = 0.96
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? pressedScale : 1.0)
+            .scaleEffect(configuration.isPressed ? (reduceMotion ? 0.99 : pressedScale) : 1.0)
             .brightness(configuration.isPressed ? -0.02 : 0.0)
-            .animation(LightsOutMotion.press, value: configuration.isPressed)
+            .animation(reduceMotion ? .easeInOut(duration: 0.12) : LightsOutMotion.press, value: configuration.isPressed)
     }
 }
 
@@ -316,6 +330,15 @@ enum LightsOutTheme {
     /// Warm cinema amber accent (echoes dimming warm light in "关灯")
     static let accent = Color(red: 0.96, green: 0.62, blue: 0.14)
     static let accentBright = Color(red: 1.0, green: 0.74, blue: 0.30)
+    /// Deep burnt orange for accent-coloured *text* on light backgrounds.
+    /// `accent`/`accentBright` as text on the light canvas is ~1.4-2:1;
+    /// this variant clears 4.5:1 for small text while staying on-brand.
+    static let accentDeep = Color(red: 0.62, green: 0.27, blue: 0.01)
+
+    /// Accent colour safe to use as text in the given scheme.
+    static func accentText(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? accentBright : accentDeep
+    }
 
     static func canvas(for scheme: ColorScheme) -> Color {
         scheme == .dark
@@ -350,7 +373,8 @@ enum LightsOutTheme {
     }
 
     static func tertiaryText(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.42) : Color(red: 0.52, green: 0.55, blue: 0.62)
+        // Tuned to clear 4.5:1 for small text on the canvas in both schemes.
+        scheme == .dark ? Color.white.opacity(0.50) : Color(red: 0.38, green: 0.41, blue: 0.48)
     }
 
     static func heroFade(for scheme: ColorScheme) -> LinearGradient {
@@ -428,7 +452,9 @@ struct QualityBadge: View {
 
     private var foreground: Color {
         if isGold {
-            return LightsOutTheme.accentBright
+            // Bright amber only reads on dark/photo backgrounds; on the
+            // light canvas it was ~1.4:1, so use the deep variant there.
+            return onDarkPhoto ? LightsOutTheme.accentBright : LightsOutTheme.accentText(for: scheme)
         }
         if onDarkPhoto {
             return .white.opacity(0.96)
@@ -465,22 +491,55 @@ struct PosterArtworkView: View {
     let palette: PaletteSeed
     var isBackdrop: Bool = false
 
+    /// Which artwork key finished loading / failed, so stale state from a
+    /// previous poster never hides or reveals the placeholder incorrectly.
+    @State private var loadedKey: String?
+    @State private var failedKey: String?
+
+    private var artworkKey: String {
+        "\(urlString ?? "")|\(fallbackURLString ?? "")"
+    }
+
+    private var hasURL: Bool {
+        !(urlString ?? "").isEmpty || !(fallbackURLString ?? "").isEmpty
+    }
+
+    private var imageLoaded: Bool {
+        if loadedKey == artworkKey { return true }
+        // Cache hit means the image renders on the first frame; no placeholder.
+        for candidate in [urlString, fallbackURLString].compactMap({ $0 }) where !candidate.isEmpty {
+            if RemoteImageCache.shared.image(for: candidate) != nil { return true }
+        }
+        return false
+    }
+
     var body: some View {
         Color.clear
             .overlay {
                 ZStack {
-                    proceduralArt
+                    // Placeholder only until real artwork is on screen: while
+                    // loading it is a plain gradient (no title flash), and
+                    // the titled art appears only with no URL or on failure.
+                    if !imageLoaded {
+                        proceduralArt(showTitle: !hasURL || failedKey == artworkKey)
+                    }
                     if let urlString, !urlString.isEmpty {
-                        CachedPosterImage(urlString: urlString, fallbackURLString: fallbackURLString)
+                        CachedPosterImage(urlString: urlString, fallbackURLString: fallbackURLString) { loaded, failed in
+                            if loaded { loadedKey = artworkKey }
+                            if failed { failedKey = artworkKey }
+                        }
                     } else if let fallbackURLString, !fallbackURLString.isEmpty {
-                        CachedPosterImage(urlString: fallbackURLString)
+                        CachedPosterImage(urlString: fallbackURLString) { loaded, failed in
+                            if loaded { loadedKey = artworkKey }
+                            if failed { failedKey = artworkKey }
+                        }
                     }
                 }
             }
             .clipped()
     }
 
-    private var proceduralArt: some View {
+    private func proceduralArt(showTitle: Bool) -> some View {
         let primary = Color(hex: palette.primaryHex)
         let secondary = Color(hex: palette.secondaryHex)
         let accent = Color(hex: palette.accentHex)
@@ -534,7 +593,7 @@ struct PosterArtworkView: View {
                     .position(x: isBackdrop ? w * 0.72 : w * 0.5, y: isBackdrop ? h * 0.42 : h * 0.38)
             }
 
-            if !isBackdrop {
+            if showTitle && !isBackdrop {
                 VStack(alignment: .leading, spacing: 6) {
                     Spacer()
                     Text(title)

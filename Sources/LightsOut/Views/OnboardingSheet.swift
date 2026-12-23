@@ -12,7 +12,17 @@ struct OnboardingSheet: View {
     let onFinish: () -> Void
 
     @State private var step: Int = 0
+    /// +1 when moving forward, -1 when going back; drives the slide
+    /// direction of the step transition.
+    @State private var stepDirection: Int = 1
     private let totalSteps = 5
+
+    private func goToStep(_ newStep: Int) {
+        stepDirection = newStep >= step ? 1 : -1
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            step = newStep
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -60,6 +70,11 @@ struct OnboardingSheet: View {
                         readyAndChangelogStep
                     }
                 }
+                .id(step)
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .offset(x: 28 * CGFloat(stepDirection))),
+                    removal: .opacity.combined(with: .offset(x: -28 * CGFloat(stepDirection)))
+                ))
                 .frame(maxWidth: .infinity, minHeight: 380, alignment: step == 0 ? .center : .topLeading)
                 .padding(.horizontal, 28)
                 .padding(.vertical, 10)
@@ -74,15 +89,16 @@ struct OnboardingSheet: View {
                 HStack(spacing: 7) {
                     ForEach(0..<totalSteps, id: \.self) { idx in
                         Button {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                                step = idx
-                            }
+                            goToStep(idx)
                         } label: {
                             Capsule()
                                 .fill(idx == step ? LightsOutTheme.accent : LightsOutTheme.tertiaryText(for: scheme).opacity(0.35))
                                 .frame(width: idx == step ? 22 : 7, height: 7)
+                                .animation(.spring(response: 0.34, dampingFraction: 0.88), value: step)
                         }
                         .buttonStyle(.plain)
+                        .help("第 \(idx + 1) 步")
+                        .accessibilityLabel("引导第 \(idx + 1) 步，共 \(totalSteps) 步")
                     }
                 }
 
@@ -90,9 +106,7 @@ struct OnboardingSheet: View {
 
                 if step > 0 {
                     Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            step -= 1
-                        }
+                        goToStep(step - 1)
                     } label: {
                         Text("上一步")
                             .font(.system(size: 13, weight: .medium))
@@ -107,9 +121,7 @@ struct OnboardingSheet: View {
 
                 Button {
                     if step + 1 < totalSteps {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            step += 1
-                        }
+                        goToStep(step + 1)
                     } else {
                         onFinish()
                     }

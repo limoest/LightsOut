@@ -6,6 +6,8 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appearanceController = AppearanceController.shared
     @State private var escMonitor: Any?
+    @AppStorage("selectedTab") private var storedTabRaw: String = AppTab.home.rawValue
+    @State private var didRestoreTab = false
 
     private var scheme: ColorScheme {
         appearanceController.resolvedColorScheme(for: store.settings.appearance)
@@ -27,28 +29,23 @@ struct ContentView: View {
             LightsOutTheme.canvas(for: scheme)
                 .ignoresSafeArea()
 
-            // Main tab stage: pure iOS Control Center optical blur with smooth fade-in & fade-out!
-            // Locked at scale 1.0 so the hero banner never shifts or jumps.
+            // Main tab stage: all four tabs stay mounted so scroll position and
+            // local state survive tab switches; only the selected tab is visible,
+            // hit-testable and exposed to accessibility.
+            // No live full-window blur behind overlays (per-frame GPU cost);
+            // depth comes from the dark scrim below instead.
             ZStack {
-                switch store.selectedTab {
-                case .home:
-                    HomeView()
-                        .transition(.opacity)
-                case .tracking:
-                    TrackingView()
-                        .transition(.opacity)
-                case .netdisk:
-                    NetdiskView()
-                        .transition(.opacity)
-                case .settings:
-                    SettingsView()
-                        .transition(.opacity)
+                tabPage(.home) {
+                    HomeView(isActive: store.selectedTab == .home && !hasOverlay && store.activePlayback == nil)
                 }
+                tabPage(.tracking) { TrackingView() }
+                tabPage(.netdisk) { NetdiskView() }
+                tabPage(.settings) { SettingsView() }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .opacity(store.activePlayback == nil ? 1 : 0)
-            .saturation(hasOverlay && store.activePlayback == nil ? 1.28 : 1.0)
-            .blur(radius: hasOverlay && store.activePlayback == nil ? 14 : 0)
+            .allowsHitTesting(!hasOverlay && store.activePlayback == nil)
+            .accessibilityHidden(hasOverlay || store.activePlayback != nil)
             .animation(.easeInOut(duration: 0.24), value: store.selectedTab)
             .animation(overlayFade, value: hasOverlay)
             .animation(.easeInOut(duration: 0.26), value: store.activePlayback != nil)
@@ -67,11 +64,12 @@ struct ContentView: View {
                 .opacity(hasOverlay ? 0.0 : 1.0)
                 .offset(y: hasOverlay && !reduceMotion ? 10 : 0)
                 .allowsHitTesting(!hasOverlay)
+                .accessibilityHidden(hasOverlay)
                 .animation(overlayFade, value: hasOverlay)
             }
 
-            // Soft neutral dark tint fading smoothly with the optical blur (never milky white!)
-            Color.black.opacity(hasOverlay && store.activePlayback == nil ? (scheme == .dark ? 0.30 : 0.18) : 0.0)
+            // Dark scrim behind overlays; replaces the old live full-window blur.
+            Color.black.opacity(hasOverlay && store.activePlayback == nil ? (scheme == .dark ? 0.42 : 0.32) : 0.0)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
                 .animation(overlayFade, value: hasOverlay)
@@ -168,6 +166,16 @@ struct ContentView: View {
         .onChange(of: hasOverlay, initial: true) { _, active in
             updateEscapeMonitor(active: active)
         }
+        .onAppear {
+            guard !didRestoreTab else { return }
+            didRestoreTab = true
+            if let restored = AppTab(rawValue: storedTabRaw) {
+                store.selectedTab = restored
+            }
+        }
+        .onChange(of: store.selectedTab) { _, newTab in
+            storedTabRaw = newTab.rawValue
+        }
         .onDisappear {
             removeEscapeMonitor()
         }
@@ -209,6 +217,16 @@ struct ContentView: View {
                 Text(String(release.body.prefix(320)))
             }
         }
+    }
+
+    @ViewBuilder
+    private func tabPage<Content: View>(_ tab: AppTab, @ViewBuilder content: () -> Content) -> some View {
+        let isSelected = store.selectedTab == tab
+        content()
+            .opacity(isSelected ? 1 : 0)
+            .allowsHitTesting(isSelected)
+            .accessibilityHidden(!isSelected)
+            .zIndex(isSelected ? 1 : 0)
     }
 
     private func updateEscapeMonitor(active: Bool) {

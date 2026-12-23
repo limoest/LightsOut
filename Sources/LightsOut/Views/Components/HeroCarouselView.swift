@@ -2,6 +2,9 @@ import SwiftUI
 
 struct HeroCarouselView: View {
     let items: [MediaItem]
+    /// False while home is covered (other tab / overlay / player):
+    /// auto-rotation pauses and resumes from the current slide.
+    var isActive: Bool = true
     let isFavorite: (MediaItem) -> Bool
     let onPlayOrOpen: (MediaItem) -> Void
     let onToggleFavorite: (MediaItem) -> Void
@@ -35,6 +38,7 @@ struct HeroCarouselView: View {
                     .clipped()
                     .id(item.id)
                     .transition(.opacity)
+                    .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: currentIndex)
 
                 // Subtle cinematic bottom-left vignette solely for text legibility
                 LinearGradient(
@@ -97,6 +101,9 @@ struct HeroCarouselView: View {
                             QualityBadge(text: tag, onDarkPhoto: true)
                         }
                     }
+                    .id("hero-badges-\(item.id)")
+                    .transition(.opacity)
+                    .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: item.id)
 
                     // Title + bilingual original title for foreign films/shows
                     VStack(alignment: .leading, spacing: 4) {
@@ -105,6 +112,8 @@ struct HeroCarouselView: View {
                             .tracking(-1.0)
                             .foregroundStyle(heroPrimaryText)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .help(item.title)
                             .shadow(color: Color.black.opacity(0.42), radius: 14, y: 4)
 
                         if let original = item.bilingualSubtitle {
@@ -113,11 +122,13 @@ struct HeroCarouselView: View {
                                 .tracking(0.2)
                                 .foregroundStyle(.white.opacity(0.78))
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                                 .shadow(color: Color.black.opacity(0.45), radius: 8, y: 2)
                         }
                     }
                     .id("hero-title-\(item.id)")
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
+                    .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: item.id)
 
                     // Overview
                     Text(item.overview)
@@ -128,6 +139,7 @@ struct HeroCarouselView: View {
                         .frame(maxWidth: 560, alignment: .leading)
                         .id("hero-desc-\(item.id)")
                         .transition(.opacity)
+                        .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: item.id)
 
                     // Action row
                     HStack(spacing: 12) {
@@ -175,15 +187,19 @@ struct HeroCarouselView: View {
                         }
                         .buttonStyle(.plain)
                         .help("搜索或粘贴网盘分享链接")
+                        .accessibilityLabel("搜索或粘贴网盘分享链接")
                     }
                     .padding(.top, 4)
+                    .id("hero-actions-\(item.id)")
+                    .transition(.opacity)
+                    .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: item.id)
 
                     // Carousel selector dots
                     if items.count > 1 {
                         HStack(spacing: 7) {
                             ForEach(items.indices, id: \.self) { idx in
                                 Button {
-                                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                                    withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp) {
                                         currentIndex = idx
                                     }
                                 } label: {
@@ -194,10 +210,16 @@ struct HeroCarouselView: View {
                                                 : heroSecondaryText.opacity(0.35)
                                         )
                                         .frame(width: idx == currentIndex ? 24 : 7, height: 7)
+                                        .frame(minWidth: 24, minHeight: 24)
+                                        .contentShape(.rect)
                                 }
                                 .buttonStyle(.plain)
+                                .help("第 \(idx + 1) 张")
+                                .accessibilityLabel("精选第 \(idx + 1) 张，共 \(items.count) 张")
+                                .accessibilityAddTraits(idx == currentIndex ? .isSelected : [])
                             }
                         }
+                        .animation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp, value: currentIndex)
                         .padding(.top, 6)
                     }
                 }
@@ -206,14 +228,17 @@ struct HeroCarouselView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(height: 455)
+        .containerRelativeFrame(.vertical) { height, _ in
+            min(max(height * 0.52, 360), 520)
+        }
         .clipped()
-        .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: currentIndex)
         .onHover { hovering in
             isHovered = hovering
         }
-        .task(id: items.count) {
-            guard items.count > 1, !reduceMotion else { return }
+        // Restarting the task on isActive flips re-arms the 6.5s timer
+        // from the current slide, so resuming never jumps a slide.
+        .task(id: [items.count, isActive ? 1 : 0, reduceMotion ? 1 : 0]) {
+            guard items.count > 1, !reduceMotion, isActive else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(6.5))
                 guard !Task.isCancelled, !isHovered else { continue }

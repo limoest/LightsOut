@@ -2,9 +2,22 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Menu-command motion constants. LightsOutMotion (GlassTheme) has no
+/// overlay/tab tokens yet, so the shared durations live here in one place.
+private enum AppMotion {
+    static let overlay = Animation.easeInOut(duration: 0.26)
+    static let tab = Animation.easeInOut(duration: 0.24)
+}
+
 @main
 struct LightsOutApp: App {
     @State private var store = AppStore()
+
+    private var isPlaying: Bool { store.activePlayback != nil }
+    private var hasOverlay: Bool { store.isSearchPresented || store.selectedMediaDetail != nil }
+    /// Tab shortcuts are inert while playing or while a modal overlay is up,
+    /// so the page never changes underneath the search/detail card.
+    private var tabSwitchDisabled: Bool { isPlaying || hasOverlay }
 
     var body: some Scene {
         WindowGroup("关灯") {
@@ -25,26 +38,36 @@ struct LightsOutApp: App {
             }
             CommandGroup(replacing: .newItem) {
                 Button("搜索网盘资源") {
-                    withAnimation(.easeInOut(duration: 0.26)) {
+                    withAnimation(AppMotion.overlay) {
                         store.isSearchPresented.toggle()
                     }
                 }
                 .keyboardShortcut("k", modifiers: .command)
+                .disabled(isPlaying || store.selectedMediaDetail != nil)
 
                 Button("打开本地视频…") {
                     openLocalVideoFile()
                 }
                 .keyboardShortcut("o", modifiers: .command)
+                .disabled(isPlaying)
             }
             CommandGroup(after: .sidebar) {
-                Button("首页") { withAnimation(.easeInOut(duration: 0.24)) { store.selectedTab = .home } }
+                Button("首页") { withAnimation(AppMotion.tab) { store.selectedTab = .home } }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("我的网盘") { withAnimation(.easeInOut(duration: 0.24)) { store.selectedTab = .netdisk } }
+                    .disabled(tabSwitchDisabled)
+                Button("我的网盘") { withAnimation(AppMotion.tab) { store.selectedTab = .netdisk } }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("追剧") { withAnimation(.easeInOut(duration: 0.24)) { store.selectedTab = .tracking } }
+                    .disabled(tabSwitchDisabled)
+                Button("追剧") { withAnimation(AppMotion.tab) { store.selectedTab = .tracking } }
                     .keyboardShortcut("3", modifiers: .command)
-                Button("我的") { withAnimation(.easeInOut(duration: 0.24)) { store.selectedTab = .settings } }
+                    .disabled(tabSwitchDisabled)
+                Button("我的") { withAnimation(AppMotion.tab) { store.selectedTab = .settings } }
                     .keyboardShortcut("4", modifiers: .command)
+                    .disabled(tabSwitchDisabled)
+                Divider()
+                Button("设置") { withAnimation(AppMotion.tab) { store.selectedTab = .settings } }
+                    .keyboardShortcut(",", modifiers: .command)
+                    .disabled(tabSwitchDisabled)
             }
         }
     }
@@ -54,15 +77,29 @@ struct LightsOutApp: App {
         let panel = NSOpenPanel()
         panel.title = "打开本地视频"
         panel.allowedContentTypes = [.movie, .video, .mpeg4Movie, .quickTimeMovie]
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        // Natural filename order (EP2 before EP10) becomes the episode order;
+        // the player's auto-next walks this list.
+        let urls = panel.urls.sorted {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+        }
+        let url = urls[0]
         let fileName = url.lastPathComponent
         let parsed = TitleParser.parse(fileName)
         let res = PlayableResolution(id: "local", label: "本地文件", url: url.absoluteString, headers: [:])
-        let ep = MediaEpisode(id: StableID.stableID(prefix: "local", value: url.path), index: parsed.episode ?? 1, title: fileName, streamURL: url.absoluteString)
+        let episodes = urls.enumerated().map { offset, fileURL in
+            MediaEpisode(
+                id: StableID.stableID(prefix: "local", value: fileURL.path),
+                index: offset + 1,
+                title: fileURL.lastPathComponent,
+                streamURL: fileURL.absoluteString
+            )
+        }
+        let ep = episodes[0]
         let line = MediaSourceLine(
             id: StableID.stableID(prefix: "local-line", value: url.path),
-            title: fileName,
+            title: urls.count > 1 ? "\(parsed.cleanTitle)（\(urls.count) 个文件）" : fileName,
             sourceName: "本地视频",
             provider: .other,
             shareURL: nil,
@@ -71,12 +108,12 @@ struct LightsOutApp: App {
             qualityTags: parsed.qualityTags,
             sizeText: nil,
             updatedAtText: nil,
-            episodes: [ep]
+            episodes: episodes
         )
         let item = MediaItem(
             id: StableID.stableID(prefix: "local-item", value: url.path),
             title: parsed.cleanTitle,
-            subtitle: fileName,
+            subtitle: urls.count > 1 ? "\(urls.count) 个本地文件" : fileName,
             year: parsed.year,
             kind: .file,
             rating: nil,
@@ -87,7 +124,7 @@ struct LightsOutApp: App {
             paletteSeed: PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(fileName) % UInt64(PaletteSeed.cinemaPresets.count))]
         )
         let resume = store.resumePosition(for: item.id, episodeID: ep.id)
-        withAnimation(.easeInOut(duration: 0.26)) {
+        withAnimation(AppMotion.overlay) {
             store.activePlayback = PlaybackSession(
                 item: item,
                 sourceLine: line,

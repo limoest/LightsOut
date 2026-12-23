@@ -9,6 +9,16 @@ struct PlayerOverlayView: View {
     let onClose: () -> Void
 
     @Environment(AppStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // Persisted playback preferences (sentinels mean "never stored", so the
+    // settings defaults apply on first run; afterwards the last-used values
+    // win over the settings defaults).
+    @AppStorage("player.volume") private var storedVolume: Double = -1
+    @AppStorage("player.rate") private var storedRate: Double = 0
+    @AppStorage("player.muted") private var storedMuted: Int = -1
+    @AppStorage("player.danmakuEnabled") private var storedDanmakuEnabled: Int = -1
+    @AppStorage("player.subtitleEnabled") private var storedSubtitleEnabled: Int = -1
 
     @State private var player = AVPlayer()
     @State private var timeObserver: Any?
@@ -40,6 +50,15 @@ struct PlayerOverlayView: View {
     @FocusState private var isPlayerFocused: Bool
 
     @State private var controlsVisible: Bool = true
+    @State private var cursorHidden: Bool = false
+    @State private var showBuffering: Bool = false
+    @State private var hudIcon: String?
+    @State private var hudText: String?
+    @State private var hudVisible: Bool = false
+    @State private var hudScale: CGFloat = 0.9
+    @State private var hudGeneration: Int = 0
+    @State private var lastStatsSampleAt: Date = .distantPast
+    @State private var preferencesRestored: Bool = false
     @State private var hideTask: Task<Void, Never>?
     @State private var isSeeking: Bool = false
     @State private var seekDraft: Double = 0
@@ -107,12 +126,13 @@ struct PlayerOverlayView: View {
             SubtitleOverlayView(
                 track: subtitleEnabled ? activeSubtitle : nil,
                 currentTime: currentTime,
-                config: store.settings.subtitle
+                config: store.settings.subtitle,
+                controlsVisible: controlsVisible
             )
             .ignoresSafeArea()
 
-            // Buffering spinner
-            if isBuffering && playbackError == nil {
+            // Buffering spinner (delayed 300ms so brief stalls don't flash)
+            if showBuffering && playbackError == nil {
                 VStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.large)
@@ -125,6 +145,7 @@ struct PlayerOverlayView: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 14)
                 .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .transition(.opacity)
             }
 
             // Playback error card
@@ -158,19 +179,45 @@ struct PlayerOverlayView: View {
                 .padding(26)
                 .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .environment(\.colorScheme, .dark)
+                .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
 
-            // Controls chrome
+            // Central transient HUD (play/pause, seek, volume)
+            if hudVisible, let hudIcon {
+                VStack(spacing: 6) {
+                    Image(systemName: hudIcon)
+                        .font(.system(size: 34, weight: .semibold))
+                        .foregroundStyle(.white)
+                    if let hudText {
+                        Text(hudText)
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+                }
+                .padding(.horizontal, 26)
+                .padding(.vertical, 20)
+                .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .scaleEffect(reduceMotion ? 1 : hudScale)
+                .transition(.opacity)
+                .allowsHitTesting(false)
+            }
+
+            // Controls chrome. Pure transitions here so revealControls'
+            // fast-in / slow-out withAnimation drives the timing.
             if controlsVisible {
                 VStack {
                     topControlBar
+                        .transition(.opacity.combined(with: .offset(y: -6)))
                     Spacer()
                     bottomControlBar
+                        .transition(.opacity.combined(with: .offset(y: 6)))
                 }
-                .transition(.opacity.animation(.easeInOut(duration: 0.2)))
             }
         }
         .environment(\.colorScheme, .dark)
+        .animation(.easeInOut(duration: 0.2), value: showBuffering)
+        .animation(.easeOut(duration: 0.22), value: playbackError)
         .onContinuousHover { phase in
             switch phase {
             case .active:
@@ -217,6 +264,23 @@ struct PlayerOverlayView: View {
             toggleFullScreen()
             return .handled
         }
+        .onKeyPress(characters: CharacterSet(charactersIn: "mM")) { _ in
+            toggleMute()
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "sS")) { _ in
+            subtitleEnabled.toggle()
+            store.showToast(subtitleEnabled ? "字幕已开启" : "字幕已关闭")
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "jJ")) { _ in
+            seek(by: -10)
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "lL")) { _ in
+            seek(by: 10)
+            return .handled
+        }
         .onKeyPress(characters: CharacterSet(charactersIn: "[")) { _ in
             stepSpeed(-1)
             return .handled
@@ -231,15 +295,35 @@ struct PlayerOverlayView: View {
         .sheet(isPresented: $isSubtitlePanelOpen, onDismiss: { isPlayerFocused = true }) {
             subtitleSheet
         }
+        // Guarded so restoring on appear doesn't write the settings
+        // defaults into storage and freeze them as "last used".
+        .onChange(of: volume) { _, newValue in if preferencesRestored { storedVolume = Double(newValue) } }
+        .onChange(of: playbackRate) { _, newValue in if preferencesRestored { storedRate = Double(newValue) } }
+        .onChange(of: isMuted) { _, newValue in if preferencesRestored { storedMuted = newValue ? 1 : 0 } }
+        .onChange(of: danmakuEnabled) { _, newValue in if preferencesRestored { storedDanmakuEnabled = newValue ? 1 : 0 } }
+        .onChange(of: subtitleEnabled) { _, newValue in if preferencesRestored { storedSubtitleEnabled = newValue ? 1 : 0 } } 
         .onAppear {
-            danmakuEnabled = store.settings.danmaku.isEnabledByDefault
-            subtitleEnabled = store.settings.subtitle.isEnabledByDefault
+            // Last-used preferences win over settings defaults once stored.
+            danmakuEnabled = storedDanmakuEnabled >= 0
+                ? storedDanmakuEnabled == 1
+                : store.settings.danmaku.isEnabledByDefault
+            subtitleEnabled = storedSubtitleEnabled >= 0
+                ? storedSubtitleEnabled == 1
+                : store.settings.subtitle.isEnabledByDefault
+            if storedVolume >= 0 { volume = Float(min(max(storedVolume, 0), 1)) }
+            if storedMuted >= 0 { isMuted = storedMuted == 1 }
+            if storedRate > 0, speeds.contains(where: { abs($0 - Float(storedRate)) < 0.01 }) {
+                playbackRate = Float(storedRate)
+            }
+            player.volume = volume
+            player.isMuted = isMuted
             danmakuQuery = session.item.title
             subtitleQuery = session.item.title
             setupTimeObserver()
             loadCurrentResolution(startAt: session.resumeSeconds)
             revealControls()
             isPlayerFocused = true
+            DispatchQueue.main.async { preferencesRestored = true }
         }
         .onDisappear {
             teardown()
@@ -253,10 +337,17 @@ struct PlayerOverlayView: View {
             handlePlaybackEnded()
         }
         .task(id: isBuffering) {
-            guard isBuffering else { return }
+            guard isBuffering else {
+                showBuffering = false
+                return
+            }
+            // Only surface the spinner if buffering lasts past 300ms.
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, isBuffering else { return }
+            showBuffering = true
             while !Task.isCancelled && isBuffering {
                 samplePlaybackStats(for: player.currentItem)
-                try? await Task.sleep(for: .milliseconds(500))
+                try? await Task.sleep(for: .seconds(1))
             }
         }
     }
@@ -275,6 +366,8 @@ struct PlayerOverlayView: View {
                     .glassEffect(.regular.interactive(), in: .circle)
             }
             .buttonStyle(.plain)
+            .help("关闭播放器 (Esc)")
+            .accessibilityLabel("关闭播放器")
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(session.item.title)
@@ -326,6 +419,8 @@ struct PlayerOverlayView: View {
                 .glassEffect(.regular.interactive(), in: .capsule)
             }
             .buttonStyle(.plain)
+            .help("弹幕搜索与设置（开关弹幕按 D）")
+            .accessibilityLabel("弹幕搜索与设置")
 
             // Subtitle button
             Button {
@@ -342,6 +437,8 @@ struct PlayerOverlayView: View {
                 .glassEffect(.regular.interactive(), in: .capsule)
             }
             .buttonStyle(.plain)
+            .help("字幕搜索与设置（开关字幕按 S）")
+            .accessibilityLabel("字幕搜索与设置")
 
             // Generic external player button — NO third-party brand names!
             Button {
@@ -359,6 +456,7 @@ struct PlayerOverlayView: View {
             }
             .buttonStyle(.plain)
             .help("使用本机已安装的其他播放器打开当前视频")
+            .accessibilityLabel("用第三方播放器打开")
         }
         .padding(.horizontal, 22)
         .padding(.top, 20)
@@ -405,12 +503,32 @@ struct PlayerOverlayView: View {
 
             // Main buttons row
             HStack(spacing: 14) {
+                if let idx = currentEpisodeIndex, idx > 0 {
+                    Button {
+                        Task { await switchToEpisode(episodeList[idx - 1]) }
+                    } label: {
+                        if isSwitchingEpisode {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "backward.end.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white.opacity(0.88))
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSwitchingEpisode)
+                    .help("播放上一集：\(episodeList[idx - 1].title)")
+                    .accessibilityLabel("播放上一集")
+                }
+
                 Button { seek(by: -10) } label: {
                     Image(systemName: "gobackward.10")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.88))
                 }
                 .buttonStyle(.plain)
+                .help("快退 10 秒 (J / ←)")
+                .accessibilityLabel("快退 10 秒")
 
                 Button { togglePlayPause() } label: {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
@@ -420,6 +538,8 @@ struct PlayerOverlayView: View {
                         .background(LightsOutTheme.accentGradient(), in: .circle)
                 }
                 .buttonStyle(.plain)
+                .help(isPlaying ? "暂停 (空格)" : "播放 (空格)")
+                .accessibilityLabel(isPlaying ? "暂停" : "播放")
 
                 Button { seek(by: 10) } label: {
                     Image(systemName: "goforward.10")
@@ -427,6 +547,8 @@ struct PlayerOverlayView: View {
                         .foregroundStyle(.white.opacity(0.88))
                 }
                 .buttonStyle(.plain)
+                .help("快进 10 秒 (L / →)")
+                .accessibilityLabel("快进 10 秒")
 
                 if let idx = currentEpisodeIndex, idx + 1 < episodeList.count {
                     Button {
@@ -443,13 +565,13 @@ struct PlayerOverlayView: View {
                     .buttonStyle(.plain)
                     .disabled(isSwitchingEpisode)
                     .help("播放下一集：\(episodeList[idx + 1].title)")
+                    .accessibilityLabel("播放下一集")
                 }
 
                 // Volume
                 HStack(spacing: 6) {
                     Button {
-                        isMuted.toggle()
-                        player.isMuted = isMuted
+                        toggleMute()
                     } label: {
                         Image(systemName: isMuted || volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
                             .font(.system(size: 14))
@@ -457,6 +579,8 @@ struct PlayerOverlayView: View {
                             .frame(width: 22)
                     }
                     .buttonStyle(.plain)
+                    .help(isMuted ? "取消静音 (M)" : "静音 (M)")
+                    .accessibilityLabel(isMuted ? "取消静音" : "静音")
                     Slider(value: Binding(
                         get: { isMuted ? 0 : Double(volume) },
                         set: { val in
@@ -484,6 +608,21 @@ struct PlayerOverlayView: View {
                 }
                 .buttonStyle(.plain)
                 .help("开关弹幕 (D)")
+                .accessibilityLabel(danmakuEnabled ? "关闭弹幕" : "开启弹幕")
+
+                // Subtitle quick toggle
+                Button {
+                    subtitleEnabled.toggle()
+                } label: {
+                    Text(subtitleEnabled ? "字" : "字✕")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(subtitleEnabled ? LightsOutTheme.accentBright : .white.opacity(0.55))
+                        .frame(width: 30, height: 26)
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("开关字幕 (S)")
+                .accessibilityLabel(subtitleEnabled ? "关闭字幕" : "开启字幕")
 
                 // Resolution menu
                 if !session.resolutions.isEmpty {
@@ -518,6 +657,8 @@ struct PlayerOverlayView: View {
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                    .help("切换画质 / 线路")
+                    .accessibilityLabel("切换画质")
                 }
 
                 // Speed menu
@@ -552,6 +693,8 @@ struct PlayerOverlayView: View {
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
                 .fixedSize()
+                .help("播放倍速（[ 减速 / ] 加速）")
+                .accessibilityLabel("播放倍速")
 
                 Button { toggleFullScreen() } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -560,6 +703,7 @@ struct PlayerOverlayView: View {
                 }
                 .buttonStyle(.plain)
                 .help("全屏 (F)")
+                .accessibilityLabel("全屏")
             }
         }
         .padding(.horizontal, 22)
@@ -942,8 +1086,14 @@ struct PlayerOverlayView: View {
             queue: .main
         ) { time in
             Task { @MainActor in
-                samplePlaybackStats(for: player.currentItem)
-                guard !isSeeking else { return }
+                // Stats (speed/bitrate/resolution) only matter while buffering
+                // or while the chrome is up; sample at most once a second.
+                if isBuffering || controlsVisible,
+                   Date().timeIntervalSince(lastStatsSampleAt) >= 1 {
+                    lastStatsSampleAt = .now
+                    samplePlaybackStats(for: player.currentItem)
+                }
+                guard !isSeeking else { return } 
                 let secs = time.seconds
                 guard secs.isFinite else { return }
                 currentTime = secs
@@ -970,11 +1120,59 @@ struct PlayerOverlayView: View {
             player.rate = playbackRate
             isPlaying = true
         }
+        showHUD(icon: isPlaying ? "play.fill" : "pause.fill")
         revealControls()
     }
 
     private func seek(by delta: Double) {
         seek(to: min(max(currentTime + delta, 0), max(duration, 0)))
+        showHUD(
+            icon: delta < 0 ? "gobackward.10" : "goforward.10",
+            text: delta < 0 ? "-10 秒" : "+10 秒"
+        )
+    }
+
+    private func toggleMute() {
+        isMuted.toggle()
+        player.isMuted = isMuted
+        showHUD(
+            icon: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+            text: isMuted ? "静音" : "\(Int((volume * 100).rounded()))%"
+        )
+        revealControls()
+    }
+
+    /// Central transient feedback. Generation guard makes rapid repeats
+    /// restart the fade instead of stacking.
+    private func showHUD(icon: String, text: String? = nil) {
+        hudGeneration += 1
+        let generation = hudGeneration
+        hudIcon = icon
+        hudText = text
+        hudScale = 0.9
+        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.32, dampingFraction: 0.85)) {
+            hudVisible = true
+            hudScale = 1
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard generation == hudGeneration else { return }
+            withAnimation(.easeIn(duration: 0.25)) {
+                hudVisible = false
+            }
+        }
+    }
+
+    /// NSCursor hide/unhide is reference-counted; the Bool guard keeps
+    /// our calls strictly paired.
+    private func setCursorHidden(_ hidden: Bool) {
+        guard cursorHidden != hidden else { return }
+        cursorHidden = hidden
+        if hidden {
+            NSCursor.hide()
+        } else {
+            NSCursor.unhide()
+        }
     }
 
     private func seek(to seconds: Double) {
@@ -1135,8 +1333,12 @@ struct PlayerOverlayView: View {
         isMuted = volume == 0
         player.volume = volume
         player.isMuted = isMuted
+        showHUD(
+            icon: isMuted ? "speaker.slash.fill" : (volume < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.2.fill"),
+            text: "\(Int((volume * 100).rounded()))%"
+        )
         revealControls()
-    }
+    } 
 
     private func stepSpeed(_ direction: Int) {
         guard let idx = speeds.firstIndex(where: { abs($0 - playbackRate) < 0.01 }) else { return }
@@ -1171,6 +1373,7 @@ struct PlayerOverlayView: View {
     }
 
     private func revealControls() {
+        setCursorHidden(false)
         withAnimation(.easeOut(duration: 0.16)) {
             controlsVisible = true
         }
@@ -1181,6 +1384,7 @@ struct PlayerOverlayView: View {
             withAnimation(.easeIn(duration: 0.25)) {
                 controlsVisible = false
             }
+            setCursorHidden(true)
         }
     }
 
@@ -1216,6 +1420,8 @@ struct PlayerOverlayView: View {
         // Invalidate any already-queued item callbacks so they can't restart
         // playback after the player has been closed.
         loadGeneration += 1
+        hudGeneration += 1
+        setCursorHidden(false)
         hideTask?.cancel()
         statusObservation?.invalidate()
         statusObservation = nil

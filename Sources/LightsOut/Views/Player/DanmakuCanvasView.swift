@@ -49,16 +49,27 @@ struct DanmakuCanvasView: View {
                     let effectiveTime = currentTime + drift + config.offsetSeconds
                     let active = activeComments(at: effectiveTime, canvasSize: geo.size)
 
-                    ZStack {
-                        ForEach(active, id: \.comment.id) { item in
-                            Text(item.comment.text)
-                                .font(.system(size: config.fontSize, weight: .semibold))
-                                .foregroundStyle(Color(argbHex: item.comment.colorHex))
-                                .shadow(color: .black.opacity(0.92), radius: 1.5, x: 0, y: 1)
-                                .shadow(color: .black.opacity(0.65), radius: 3, x: 0, y: 0)
-                                .opacity(config.opacity)
-                                .fixedSize()
-                                .position(x: item.x, y: item.y)
+                    // Single Canvas pass instead of a Text view + two
+                    // shadows per comment; one shadow filter for all.
+                    Canvas { context, _ in
+                        context.opacity = config.opacity
+                        context.addFilter(.shadow(
+                            color: .black.opacity(0.85),
+                            radius: 2,
+                            x: 0,
+                            y: 1
+                        ))
+                        for item in active {
+                            let resolved = context.resolve(
+                                Text(item.comment.text)
+                                    .font(.system(size: config.fontSize, weight: .semibold))
+                                    .foregroundStyle(Color(argbHex: item.comment.colorHex))
+                            )
+                            context.draw(
+                                resolved,
+                                at: CGPoint(x: item.x, y: item.y),
+                                anchor: .center
+                            )
                         }
                     }
                     .allowsHitTesting(false)

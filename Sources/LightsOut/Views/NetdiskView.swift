@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct NetdiskView: View {
@@ -15,7 +16,50 @@ struct NetdiskView: View {
     @State private var isResolvingPlay: Bool = false
     @State private var errorMessage: String?
     @State private var searchText: String = ""
-    @State private var isGridView: Bool = false
+    // View preferences persist across launches.
+    @AppStorage("lightsout.netdiskGridView") private var isGridView: Bool = false
+    @AppStorage("lightsout.netdiskSort") private var fileSortRaw: String = FileSort.name.rawValue
+    @AppStorage("lightsout.netdiskOnlyVideo") private var onlyVideo: Bool = false
+
+    private enum FileSort: String, CaseIterable, Identifiable {
+        case name = "名称"
+        case size = "大小"
+        case time = "时间"
+        var id: String { rawValue }
+    }
+
+    private var fileSort: FileSort {
+        FileSort(rawValue: fileSortRaw) ?? .name
+    }
+
+    /// Cached filter+sort result, recomputed only when its inputs
+    /// change — sorting thousands of names on every render would jank.
+    @State private var displayedFiles: [NetdiskFile] = []
+
+    /// Folders always stay visible under only-video (so navigation
+    /// still works) and sort first.
+    private func recomputeDisplayedFiles() {
+        let filtered = onlyVideo ? files.filter { $0.isFolder || $0.isVideo } : files
+        displayedFiles = filtered.sorted { lhs, rhs in
+            if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
+            switch fileSort {
+            case .name:
+                return lhs.name.compare(rhs.name, options: [.numeric, .caseInsensitive], locale: Locale(identifier: "zh-Hans")) == .orderedAscending
+            case .size:
+                if lhs.sizeBytes != rhs.sizeBytes { return lhs.sizeBytes > rhs.sizeBytes }
+                return lhs.name < rhs.name
+            case .time:
+                let ld = lhs.updatedAt ?? .distantPast
+                let rd = rhs.updatedAt ?? .distantPast
+                if ld != rd { return ld > rd }
+                return lhs.name < rhs.name
+            }
+        }
+    }
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     @State private var isCleaningTemp: Bool = false
     /// Bumped on every directory load / drive search; only the latest
     /// request may publish results, so fast folder switching can't be
@@ -45,8 +89,10 @@ struct NetdiskView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(LightsOutMotion.fluid, value: activeProvider)
-        .animation(LightsOutMotion.fluid, value: isGridView)
+        // Short opacity-style fades only; animating the whole file
+        // grid/list layout with a spring janks on large directories.
+        .animation(.easeInOut(duration: 0.18), value: activeProvider)
+        .animation(.easeInOut(duration: 0.18), value: isGridView)
         .task(id: "\(store.hasQuarkCookie)-\(activeProvider.rawValue)") {
             refreshDriveLoginCache()
             if activeProvider == .quark && store.hasQuarkCookie {
@@ -62,6 +108,9 @@ struct NetdiskView: View {
                 refreshDriveLoginCache()
             }
         }
+        .onChange(of: files) { _, _ in recomputeDisplayedFiles() }
+        .onChange(of: fileSortRaw) { _, _ in recomputeDisplayedFiles() }
+        .onChange(of: onlyVideo) { _, _ in recomputeDisplayedFiles() }
     }
 
     private func refreshDriveLoginCache() {
@@ -292,6 +341,8 @@ struct NetdiskView: View {
                                     .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
                             }
                             .buttonStyle(.plain)
+                            .help("清除搜索")
+                            .accessibilityLabel("清除搜索")
                         }
                     }
                     .padding(.horizontal, 12)
@@ -316,8 +367,47 @@ struct NetdiskView: View {
                         .disabled(isCleaningTemp)
                     }
 
+                    Menu {
+                        ForEach(FileSort.allCases) { option in
+                            Button {
+                                fileSortRaw = option.rawValue
+                            } label: {
+                                if fileSort == option {
+                                    Label("按\(option.rawValue)排序", systemImage: "checkmark")
+                                } else {
+                                    Text("按\(option.rawValue)排序")
+                                }
+                            }
+                        }
+                        Divider()
+                        Toggle("只看视频", isOn: $onlyVideo)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text(fileSort.rawValue)
+                                .font(.system(size: 12.5, weight: .medium))
+                            if onlyVideo {
+                                Image(systemName: "film")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(LightsOutTheme.accent)
+                            }
+                        }
+                        .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                        .background(LightsOutTheme.elevatedCard(for: scheme), in: .capsule)
+                        .overlay(Capsule().strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("排序与筛选")
+                    .accessibilityLabel("排序与筛选，当前按\(fileSort.rawValue)排序\(onlyVideo ? "，只看视频" : "")")
+
                     Button {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
                             isGridView.toggle()
                         }
                     } label: {
@@ -395,35 +485,67 @@ struct NetdiskView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 64)
-                } else if files.isEmpty {
+                } else if displayedFiles.isEmpty {
                     VStack(spacing: 10) {
-                        Image(systemName: "folder")
+                        Image(systemName: isSearching ? "magnifyingglass" : "folder")
                             .font(.system(size: 36, weight: .light))
                             .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
-                        Text("此目录暂无内容")
+                        Text(isSearching ? "没有找到「\(searchText)」" : (onlyVideo && !files.isEmpty ? "此目录没有视频文件" : "此目录暂无内容"))
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                        if isSearching {
+                            Button("清除搜索") {
+                                searchText = ""
+                                Task { await loadDirectory(id: currentDirID) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .padding(.top, 4)
+                        } else if onlyVideo && !files.isEmpty {
+                            Button("显示全部文件") {
+                                onlyVideo = false
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .padding(.top, 4)
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 72)
+                    .transition(.opacity)
                 } else if isGridView {
                     LazyVGrid(
                         columns: [GridItem(.adaptive(minimum: 156, maximum: 196), spacing: 14)],
                         spacing: 14
                     ) {
-                        ForEach(files) { file in
+                        ForEach(displayedFiles) { file in
                             gridCell(file)
                         }
                     }
+                    .transition(.opacity)
                 } else {
-                    RoundedGroupedCard {
-                        ForEach(Array(files.enumerated()), id: \.element.id) { idx, file in
+                    // Lazy rows inside the same grouped-card chrome, so a
+                    // directory with thousands of files doesn't build
+                    // every row up front.
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(displayedFiles.enumerated()), id: \.element.id) { idx, file in
                             if idx > 0 {
                                 Divider().opacity(0.4).padding(.leading, 58)
                             }
                             listRow(file)
                         }
                     }
+                    .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.75)
+                    )
+                    .shadow(
+                        color: Color.black.opacity(scheme == .dark ? 0.24 : 0.05),
+                        radius: scheme == .dark ? 16 : 12,
+                        y: 6
+                    )
+                    .transition(.opacity)
                 }
             }
             .padding(.horizontal, 32)
@@ -509,6 +631,7 @@ struct NetdiskView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu { fileMenu(file) }
     }
 
     private func gridCell(_ file: NetdiskFile) -> some View {
@@ -527,13 +650,14 @@ struct NetdiskView: View {
                 Text(file.name)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                    .lineLimit(2)
+                    // Always reserve two lines so cards in a row align
+                    // whether the name wraps or not.
+                    .lineLimit(2, reservesSpace: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if !file.formattedSize.isEmpty {
-                    Text(file.formattedSize)
-                        .font(.system(size: 11))
-                        .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
-                }
+                Text(file.formattedSize.isEmpty ? " " : file.formattedSize)
+                    .font(.system(size: 11))
+                    .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                    .lineLimit(1)
             }
             .padding(10)
             .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -543,6 +667,31 @@ struct NetdiskView: View {
             )
         }
         .buttonStyle(.plain)
+        .contextMenu { fileMenu(file) }
+    }
+
+    @ViewBuilder
+    private func fileMenu(_ file: NetdiskFile) -> some View {
+        if file.isFolder {
+            Button {
+                handleTap(file)
+            } label: {
+                Label("打开文件夹", systemImage: "folder")
+            }
+        } else if file.isVideo {
+            Button {
+                handleTap(file)
+            } label: {
+                Label("播放", systemImage: "play.fill")
+            }
+        }
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(file.name, forType: .string)
+            store.showToast("已复制文件名")
+        } label: {
+            Label("复制文件名", systemImage: "doc.on.doc")
+        }
     }
 
     private func iconName(for file: NetdiskFile) -> String {

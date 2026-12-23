@@ -27,7 +27,6 @@ struct MediaDetailSheet: View {
     @State private var truncatedLineIDs: Set<String> = []
     @State private var measuredContentHeight: CGFloat?
 
-    private let maxCardHeight: CGFloat = 620
     private let metadataService = MetadataService()
     private let doubanService = DoubanService()
 
@@ -54,19 +53,78 @@ struct MediaDetailSheet: View {
         return bg != item.posterURL
     }
 
-    private var resolvedCardHeight: CGFloat {
+    private func resolvedCardHeight(maxHeight: CGFloat) -> CGFloat {
         let fallback: CGFloat = hasWidescreenBackdrop ? 430 : 376
-        return min(measuredContentHeight ?? fallback, maxCardHeight)
+        return min(measuredContentHeight ?? fallback, maxHeight)
     }
 
-    private var shouldScroll: Bool {
-        (measuredContentHeight ?? 0) > maxCardHeight
+    private func shouldScroll(maxHeight: CGFloat) -> Bool {
+        (measuredContentHeight ?? 0) > maxHeight
+    }
+
+    // MARK: - Continue watching
+
+    private var historyRecord: WatchRecord? {
+        store.historyRecord(for: item.id)
+    }
+
+    private var savedEpisodeIndex: Int? {
+        historyRecord.flatMap { AppStore.savedEpisodeIndex(in: $0) }
+    }
+
+    /// The episode the user left off at, matched in the active line first
+    /// by exact id, then by episode index across lines.
+    private func matchedEpisode(in episodes: [MediaEpisode]) -> MediaEpisode? {
+        guard let record = historyRecord else { return nil }
+        if let episodeID = record.episodeID,
+           let exact = episodes.first(where: { $0.id == episodeID }) {
+            return exact
+        }
+        guard let index = savedEpisodeIndex else { return nil }
+        return episodes.first(where: { $0.index == index })
+            ?? episodes.first(where: { AppStore.episodeNumber(in: $0.title) == index })
+    }
+
+    private var continueEpisode: MediaEpisode? {
+        guard let ep = matchedEpisode(in: activeEpisodes),
+              store.resumePosition(for: item.id, episode: ep) > 5 else { return nil }
+        return ep
+    }
+
+    private func isCurrentEpisode(_ ep: MediaEpisode) -> Bool {
+        matchedEpisode(in: [ep]) != nil
+    }
+
+    private func isWatchedEpisode(_ ep: MediaEpisode) -> Bool {
+        guard let record = historyRecord, let index = savedEpisodeIndex else { return false }
+        if ep.index < index { return true }
+        return ep.index == index
+            && AppStore.isFinished(positionSeconds: record.positionSeconds, durationSeconds: record.durationSeconds)
+    }
+
+    private static func formatResumeTime(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds))
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+        }
+        return String(format: "%02d:%02d", total / 60, total % 60)
     }
 
     var body: some View {
+        GeometryReader { proxy in
+            // Card follows the window: never wider than 740, never closer
+            // than 32pt to either edge; height capped relative to window.
+            let cardWidth = min(740, max(320, proxy.size.width - 64))
+            let maxCardHeight = min(620, max(360, proxy.size.height - 64))
+            card(width: cardWidth, maxHeight: maxCardHeight)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func card(width: CGFloat, maxHeight: CGFloat) -> some View {
         ScrollView {
             cardBody
-                .frame(width: 740, alignment: .topLeading)
+                .frame(width: width, alignment: .topLeading)
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.size.height
@@ -75,16 +133,16 @@ struct MediaDetailSheet: View {
                     if measuredContentHeight == nil {
                         measuredContentHeight = newHeight
                     } else if abs((measuredContentHeight ?? 0) - newHeight) > 0.5 {
-                        withAnimation(.easeInOut(duration: 0.22)) {
+                        withAnimation(LightsOutMotion.fluid) {
                             measuredContentHeight = newHeight
                         }
                     }
                 }
         }
         .contentMargins(0, for: .scrollContent)
-        .scrollDisabled(!shouldScroll)
-        .scrollIndicators(shouldScroll ? .automatic : .hidden)
-        .frame(width: 740, height: resolvedCardHeight)
+        .scrollDisabled(!shouldScroll(maxHeight: maxHeight))
+        .scrollIndicators(shouldScroll(maxHeight: maxHeight) ? .automatic : .hidden)
+        .frame(width: width, height: resolvedCardHeight(maxHeight: maxHeight))
         .background {
             PreBlurredArtworkView(
                 primaryURL: hasWidescreenBackdrop ? item.backdropURL : item.posterURL,
@@ -113,6 +171,8 @@ struct MediaDetailSheet: View {
                     .glassEffect(.regular.tint(Color.black.opacity(0.28)).interactive(), in: .circle)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("关闭详情")
+            .help("关闭")
             .padding(16)
         }
         .environment(\.colorScheme, .dark)
@@ -153,7 +213,13 @@ struct MediaDetailSheet: View {
                     shareTokensByLine[line.id] = (pwdID, stoken)
                 }
             }
-            selectedLineID = item.sourceLines.first?.id
+            // Reopen on the line the user last watched from, when known.
+            if let lastLineID = historyRecord?.sourceLineID,
+               item.sourceLines.contains(where: { $0.id == lastLineID }) {
+                selectedLineID = lastLineID
+            } else {
+                selectedLineID = item.sourceLines.first?.id
+            }
         }
         .task(id: item.id) {
             await loadDoubanDetailIfNeeded()
@@ -316,14 +382,14 @@ struct MediaDetailSheet: View {
             Button {
                 if let line = activeLine, line.provider != .quark, activeEpisodes.isEmpty, let urlStr = line.shareURL {
                     openExternalShareLine(line, urlString: urlStr)
-                } else if let firstEp = activeEpisodes.first {
-                    Task { await playEpisode(firstEp) }
+                } else if let targetEp = continueEpisode ?? activeEpisodes.first {
+                    Task { await playEpisode(targetEp) }
                 } else if activeLine != nil {
                     Task { await parseSelectedLine(autoPlayFirst: true) }
                 } else {
                     store.pendingSearchQuery = item.isDemo ? "" : item.title
                     onClose()
-                    withAnimation(.easeInOut(duration: 0.26)) {
+                    withAnimation(LightsOutMotion.fluid) {
                         store.isSearchPresented = true
                     }
                 }
@@ -497,31 +563,51 @@ struct MediaDetailSheet: View {
                         Button {
                             Task { await playEpisode(ep) }
                         } label: {
+                            let isCurrent = isCurrentEpisode(ep)
+                            let isWatched = isWatchedEpisode(ep)
                             HStack(spacing: 10) {
-                                Image(systemName: "play.circle.fill")
+                                Image(systemName: isWatched && !isCurrent ? "checkmark.circle.fill" : "play.circle.fill")
                                     .font(.system(size: 17))
-                                    .foregroundStyle(LightsOutTheme.accentBright)
+                                    .foregroundStyle(isWatched && !isCurrent
+                                        ? Color.white.opacity(0.45)
+                                        : LightsOutTheme.accentBright)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(ep.title)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(.white)
+                                        .font(.system(size: 12.5, weight: isCurrent ? .semibold : .medium))
+                                        .foregroundStyle(.white.opacity(isWatched && !isCurrent ? 0.62 : 1))
                                         .lineLimit(1)
-                                    if let size = ep.formattedSize {
+                                    if isCurrent {
+                                        Text("上次看到")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(LightsOutTheme.accentBright)
+                                    } else if let size = ep.formattedSize {
                                         Text(size)
                                             .font(.system(size: 10.5))
                                             .foregroundStyle(.white.opacity(0.65))
                                     }
                                 }
                                 Spacer(minLength: 0)
+                                if isWatched {
+                                    Text("已看")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                }
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
-                            .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(
+                                isCurrent ? LightsOutTheme.accent.opacity(0.30) : Color.black.opacity(0.26),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6)
+                                    .strokeBorder(
+                                        isCurrent ? LightsOutTheme.accent : Color.white.opacity(0.12),
+                                        lineWidth: isCurrent ? 1.2 : 0.6
+                                    )
                             )
                         }
+                        .accessibilityLabel(isCurrentEpisode(ep) ? "\(ep.title)，上次看到" : ep.title)
                         .buttonStyle(.plain)
                         // Prevent double-taps from starting concurrent transfers
                         // that race to set the active playback session.
@@ -579,7 +665,7 @@ struct MediaDetailSheet: View {
             cookie: store.doubanCookie
         ), !Task.isCancelled else { return }
 
-        withAnimation(.easeInOut(duration: 0.22)) {
+        withAnimation(LightsOutMotion.crisp) {
             if let intro = detail.intro, !intro.isEmpty {
                 item.overview = intro
             }
@@ -609,9 +695,20 @@ struct MediaDetailSheet: View {
         if let line = activeLine, line.provider != .quark, activeEpisodes.isEmpty, line.shareURL != nil {
             return "打开\(line.provider.displayName)链接"
         }
-        if activeEpisodes.isEmpty { return "解析并播放" }
-        if let first = activeEpisodes.first, store.resumePosition(for: item.id, episodeID: first.id) > 5 {
-            return "继续播放"
+        if activeEpisodes.isEmpty {
+            // Line not parsed yet, but history still tells us where we left off.
+            if let record = historyRecord, let index = savedEpisodeIndex,
+               store.resumePosition(for: item.id, episodeID: record.episodeID) > 5 {
+                let time = Self.formatResumeTime(record.positionSeconds)
+                return (item.kind != .movie && item.kind != .file) ? "继续播放 第 \(index) 集 · \(time)" : "继续播放 · \(time)"
+            }
+            return "解析并播放"
+        }
+        if let ep = continueEpisode {
+            let time = Self.formatResumeTime(store.resumePosition(for: item.id, episode: ep))
+            return activeEpisodes.count > 1
+                ? "继续播放 第 \(ep.index) 集 · \(time)"
+                : "继续播放 · \(time)"
         }
         return "立即播放"
     }
@@ -700,13 +797,13 @@ struct MediaDetailSheet: View {
             }
             guard generation == parseGeneration,
                   selectedLineID == nil || selectedLineID == line.id else { return }
-            if autoPlayFirst, let first = episodes.first {
-                await playEpisode(first)
+            if autoPlayFirst, let target = matchedEpisode(in: episodes) ?? episodes.first {
+                await playEpisode(target)
             }
         } catch {
             guard generation == parseGeneration,
                   selectedLineID == nil || selectedLineID == line.id else { return }
-            statusError = error.localizedDescription
+            statusError = AppStore.friendlyErrorMessage(error.localizedDescription)
         }
     }
 
@@ -721,11 +818,11 @@ struct MediaDetailSheet: View {
         // Direct HTTP/HLS stream from CMS source
         if let direct = ep.streamURL, !direct.isEmpty {
             let res = PlayableResolution(id: "direct", label: "直连", url: direct, headers: [:])
-            let resume = store.resumePosition(for: item.id, episodeID: ep.id)
+            let resume = store.resumePosition(for: item.id, episode: ep)
             var resolvedLine = activeLine
             resolvedLine?.episodes = activeEpisodes
             onClose()
-            withAnimation(.easeInOut(duration: 0.26)) {
+            withAnimation(LightsOutMotion.fluid) {
                 store.activePlayback = PlaybackSession(
                     item: item,
                     sourceLine: resolvedLine,
@@ -799,7 +896,7 @@ struct MediaDetailSheet: View {
                 cookie: cookie
             )
 
-            let resume = store.resumePosition(for: item.id, episodeID: ep.id)
+            let resume = store.resumePosition(for: item.id, episode: ep)
             var resolvedLine = activeLine
             resolvedLine?.episodes = activeEpisodes
             if let tokenInfo = resolvedTokenInfo {
@@ -807,7 +904,7 @@ struct MediaDetailSheet: View {
                 resolvedLine?.shareStoken = tokenInfo.stoken
             }
             onClose()
-            withAnimation(.easeInOut(duration: 0.26)) {
+            withAnimation(LightsOutMotion.fluid) {
                 store.activePlayback = PlaybackSession(
                     item: item,
                     sourceLine: resolvedLine,
@@ -820,7 +917,7 @@ struct MediaDetailSheet: View {
                 )
             }
         } catch {
-            statusError = error.localizedDescription
+            statusError = AppStore.friendlyErrorMessage(error.localizedDescription)
         }
     }
 }

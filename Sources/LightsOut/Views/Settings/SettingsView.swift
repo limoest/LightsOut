@@ -21,16 +21,44 @@ struct SettingsView: View {
     private let aggregator = SearchAggregator()
     private let doubanGreen = Color(red: 0.20, green: 0.72, blue: 0.44)
 
+    /// Section titles in display order, used by the anchor chips.
+    private static let sectionNames = ["网盘账号", "豆瓣", "外观", "播放", "iCloud", "搜索", "海报", "弹幕", "字幕", "关于"]
+
     var body: some View {
         @Bindable var bindableStore = store
 
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 14) {
                     Text("我的")
                         .font(.system(size: 32, weight: .bold))
                         .tracking(-0.6)
                         .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+
+                    // Anchor chips: jump straight to a section instead of
+                    // scrolling the whole page.
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Self.sectionNames, id: \.self) { name in
+                                Button(name) {
+                                    withAnimation(.easeInOut(duration: 0.3)) {
+                                        proxy.scrollTo("settings-\(name)", anchor: .top)
+                                    }
+                                }
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 6)
+                                .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
+                                .overlay(Capsule().strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+                                .buttonStyle(.plain)
+                                .help("跳到「\(name)」分区")
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .scrollClipDisabled()
                 }
                 .padding(.top, 46)
 
@@ -709,7 +737,13 @@ struct SettingsView: View {
                 }
             }
             .padding(.horizontal, 32)
-            .padding(.bottom, 128)
+            // Same bottom clearance as Home / Tracking / Netdisk (120).
+            .padding(.bottom, 120)
+            // Cap the column width and center it, so on wide windows a
+            // row's label and its control don't end up a metre apart.
+            .frame(maxWidth: 880)
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
         }
         .task(id: store.doubanProfile?.userID) {
             await backfillDoubanAvatarIfNeeded()
@@ -778,6 +812,8 @@ struct SettingsView: View {
             .tracking(-0.2)
             .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
             .padding(.horizontal, 4)
+            // Anchor target for the chips at the top of the page.
+            .id("settings-\(title)")
     }
 
     private func settingRow<Control: View>(

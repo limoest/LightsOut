@@ -92,7 +92,9 @@ nonisolated struct MetadataService {
             let dateStr = (dict["release_date"] as? String) ?? (dict["first_air_date"] as? String) ?? ""
             let year = Int(dateStr.prefix(4))
             let poster = (dict["poster_path"] as? String).map { "https://image.tmdb.org/t/p/w780\($0)" }
-            let backdrop = (dict["backdrop_path"] as? String).map { "https://image.tmdb.org/t/p/w1280\($0)" }
+            // Backdrops fill the full-width Hero/detail header; w1280 is soft
+            // on Retina, so fetch w1920 (downsampling keeps 1920 for these).
+            let backdrop = (dict["backdrop_path"] as? String).map { "https://image.tmdb.org/t/p/w1920\($0)" }
             let palette = PaletteSeed.cinemaPresets[idx % PaletteSeed.cinemaPresets.count]
 
             return MediaItem(
@@ -175,7 +177,7 @@ nonisolated struct MetadataService {
         let vote = (picked["vote_average"] as? Double).map { ($0 * 10).rounded() / 10 }
         let overview = (picked["overview"] as? String)
         let poster = (picked["poster_path"] as? String).map { "https://image.tmdb.org/t/p/w780\($0)" }
-        let backdrop = (picked["backdrop_path"] as? String).map { "https://image.tmdb.org/t/p/w1280\($0)" }
+        let backdrop = (picked["backdrop_path"] as? String).map { "https://image.tmdb.org/t/p/w1920\($0)" }
 
         return MetadataMatch(
             tmdbID: id,

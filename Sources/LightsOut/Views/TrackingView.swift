@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct TrackingView: View {
@@ -47,6 +48,7 @@ struct TrackingView: View {
     }
 
     @State private var filter: Filter = .wish
+    @State private var showClearHistoryConfirm: Bool = false
     @AppStorage("lightsout.trackingSortOption") private var sortOptionRaw: String = SortOption.recent.rawValue
     @Namespace private var segmentNS
 
@@ -119,7 +121,7 @@ struct TrackingView: View {
 
                     if filter == .history && !store.watchHistory.isEmpty {
                         Button("清空历史") {
-                            store.clearHistory()
+                            showClearHistoryConfirm = true
                         }
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(.red.opacity(0.85))
@@ -174,6 +176,8 @@ struct TrackingView: View {
                                         Text("\(badgeCount)")
                                             .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                                             .foregroundStyle(isActive ? LightsOutTheme.accent : LightsOutTheme.tertiaryText(for: scheme))
+                                            .contentTransition(.numericText())
+                                            .animation(.easeInOut(duration: 0.18), value: badgeCount)
                                     }
                                 }
                                 .font(.system(size: 13, weight: isActive ? .semibold : .medium))
@@ -200,9 +204,9 @@ struct TrackingView: View {
                     Menu {
                         ForEach(availableSortOptions) { option in
                             Button {
-                                withAnimation(.easeInOut(duration: 0.22)) {
-                                    sortOptionRaw = option.rawValue
-                                }
+                                // Reordering a lazy grid under animation is
+                                // expensive and janky; apply instantly.
+                                sortOptionRaw = option.rawValue
                             } label: {
                                 if sortOption == option {
                                     Label(option.title, systemImage: "checkmark")
@@ -234,6 +238,8 @@ struct TrackingView: View {
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                    .help("选择排序方式")
+                    .accessibilityLabel("排序方式，当前\(effectiveSortLabel)")
                 }
 
                 // Content
@@ -282,7 +288,17 @@ struct TrackingView: View {
                             spacing: 22
                         ) {
                             ForEach(currentFavorites) { item in
-                                PosterCard(item: item) {
+                                // PosterCard's built-in context menu covers
+                                // open / toggle favourite / copy title.
+                                PosterCard(
+                                    item: item,
+                                    isFavorite: store.isFavorite(item),
+                                    onToggleFavorite: {
+                                        withAnimation(LightsOutMotion.crisp) {
+                                            store.toggleFavorite(item)
+                                        }
+                                    }
+                                ) {
                                     withAnimation(.easeInOut(duration: 0.26)) {
                                         store.selectedMediaDetail = item
                                     }
@@ -299,12 +315,29 @@ struct TrackingView: View {
                     }
                 }
                 }
-                .id(filter)
-                .transition(.opacity.combined(with: .offset(y: 6)))
-                .animation(LightsOutMotion.fluid, value: filter)
+                // No .id(filter): switching categories crossfades in place
+                // instead of destroying and rebuilding the whole grid
+                // (which also threw away scroll position and re-ran the
+                // poster loading path).
+                .transition(.opacity)
+                .animation(.easeInOut(duration: 0.18), value: filter)
             }
             .padding(.horizontal, 32)
             .padding(.bottom, 120)
+        }
+        .confirmationDialog(
+            "清空全部观看历史？",
+            isPresented: $showClearHistoryConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("清空历史", role: .destructive) {
+                withAnimation(LightsOutMotion.crisp) {
+                    store.clearHistory()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("共 \(store.watchHistory.count) 条记录将被删除，播放进度也会一并清除，此操作无法撤销。")
         }
     }
 
@@ -487,7 +520,9 @@ struct TrackingView: View {
             ForEach(entries) { entry in
                 PosterCard(
                     item: entry.item,
-                    subtitleOverride: doubanCardSubtitle(for: entry)
+                    subtitleOverride: doubanCardSubtitle(for: entry),
+                    isFavorite: store.isFavorite(entry.item),
+                    onToggleFavorite: { store.toggleFavorite(entry.item) }
                 ) {
                     withAnimation(.easeInOut(duration: 0.26)) {
                         store.selectedMediaDetail = entry.item
@@ -563,7 +598,9 @@ struct TrackingView: View {
                             .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
 
                         Button {
-                            store.removeHistory(id: record.id)
+                            withAnimation(LightsOutMotion.crisp) {
+                                store.removeHistory(id: record.id)
+                            }
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 11, weight: .semibold))
@@ -572,6 +609,8 @@ struct TrackingView: View {
                                 .background(LightsOutTheme.subtleCard(for: scheme), in: .circle)
                         }
                         .buttonStyle(.plain)
+                        .help("删除这条观看记录")
+                        .accessibilityLabel("删除《\(record.item.title)》的观看记录")
                     }
                     .padding(12)
                     .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -581,6 +620,38 @@ struct TrackingView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .contextMenu {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.26)) {
+                            store.selectedMediaDetail = record.item
+                        }
+                    } label: {
+                        Label("继续播放", systemImage: "play.fill")
+                    }
+                    Button {
+                        store.toggleFavorite(record.item)
+                    } label: {
+                        Label(
+                            store.isFavorite(record.item) ? "取消收藏" : "收藏",
+                            systemImage: store.isFavorite(record.item) ? "bookmark.slash" : "bookmark"
+                        )
+                    }
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(record.item.title, forType: .string)
+                        store.showToast("已复制片名")
+                    } label: {
+                        Label("复制片名", systemImage: "doc.on.doc")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        withAnimation(LightsOutMotion.crisp) {
+                            store.removeHistory(id: record.id)
+                        }
+                    } label: {
+                        Label("删除记录", systemImage: "trash")
+                    }
+                }
             }
         }
     }

@@ -1,6 +1,10 @@
 import SwiftUI
 
 struct HomeView: View {
+    /// False when another tab / an overlay / the player covers home;
+    /// pauses the hero auto-rotation (tabs stay mounted now).
+    var isActive: Bool = true
+
     @Environment(AppStore.self) private var store
     @Environment(\.colorScheme) private var scheme
 
@@ -11,6 +15,10 @@ struct HomeView: View {
     }
 
     @State private var doubanHotTab: DoubanHotTab = .movie
+    /// Distinguishes "not loaded yet" from "loaded but empty/failed"
+    /// so the empty states don't flash on first appearance.
+    @State private var hasAttemptedDoubanLoad: Bool = false
+    @State private var hasAttemptedTrendingLoad: Bool = false
     @Namespace private var doubanHotNS
 
     private let metadataService = MetadataService()
@@ -49,6 +57,7 @@ struct HomeView: View {
                 if !heroItems.isEmpty {
                     HeroCarouselView(
                         items: heroItems,
+                        isActive: isActive,
                         isFavorite: { store.isFavorite($0) },
                         onPlayOrOpen: { item in
                             if item.sourceLines.isEmpty {
@@ -77,14 +86,23 @@ struct HomeView: View {
                     // Continue watching row
                     if !store.watchHistory.isEmpty {
                         sectionHeader(title: "继续观看", subtitle: "从上次停下的那一秒接着看") {
-                            Button("查看全部") {
+                            Button {
                                 withAnimation(.easeInOut(duration: 0.24)) {
                                     store.selectedTab = .tracking
                                 }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text("查看全部")
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
                             }
                             .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(LightsOutTheme.accent)
+                            // Accent orange is too light on the light canvas
+                            // (~1.95:1); use the deep-orange variant there.
+                            .foregroundStyle(scheme == .dark ? LightsOutTheme.accent : Color(red: 0.82, green: 0.41, blue: 0.04))
                             .buttonStyle(.plain)
+                            .help("在追剧页查看全部观看历史")
                         }
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 16) {
@@ -93,6 +111,9 @@ struct HomeView: View {
                                         item: record.item,
                                         progress: record.progress,
                                         subtitleOverride: record.episodeTitle.map { "\($0) · \(record.formattedProgress)" } ?? record.formattedProgress,
+                                        width: 166,
+                                        isFavorite: store.isFavorite(record.item),
+                                        onToggleFavorite: { store.toggleFavorite(record.item) },
                                         onTap: {
                                             withAnimation(.easeInOut(duration: 0.26)) {
                                                 store.selectedMediaDetail = record.item
@@ -102,7 +123,11 @@ struct HomeView: View {
                                 }
                             }
                             .padding(.horizontal, 32)
+                            // Room for the hover lift + shadow so the
+                            // horizontal scroll view doesn't clip them.
+                            .padding(.vertical, 12)
                         }
+                        .scrollClipDisabled()
                     }
 
                     // Douban Hot section (movie / TV switcher, works zero-login!)
@@ -123,7 +148,7 @@ struct HomeView: View {
                                 ForEach(DoubanHotTab.allCases) { tab in
                                     let active = doubanHotTab == tab
                                     Button {
-                                        withAnimation(.easeInOut(duration: 0.22)) {
+                                        withAnimation(.easeInOut(duration: 0.18)) {
                                             doubanHotTab = tab
                                         }
                                     } label: {
@@ -160,7 +185,7 @@ struct HomeView: View {
                         }
                         .padding(.horizontal, 32)
 
-                        if store.isRefreshingDoubanHot && activeDoubanHotItems.isEmpty {
+                        if (store.isRefreshingDoubanHot || !hasAttemptedDoubanLoad) && activeDoubanHotItems.isEmpty {
                             HStack(spacing: 10) {
                                 ProgressView().controlSize(.small)
                                 Text("正在加载豆瓣热门…")
@@ -175,7 +200,11 @@ struct HomeView: View {
                                 spacing: 22
                             ) {
                                 ForEach(activeDoubanHotItems) { item in
-                                    PosterCard(item: item) {
+                                    PosterCard(
+                                        item: item,
+                                        isFavorite: store.isFavorite(item),
+                                        onToggleFavorite: { store.toggleFavorite(item) }
+                                    ) {
                                         withAnimation(.easeInOut(duration: 0.26)) {
                                             store.selectedMediaDetail = item
                                         }
@@ -185,7 +214,16 @@ struct HomeView: View {
                             .padding(.horizontal, 32)
                             .id(doubanHotTab)
                             .transition(.opacity)
-                            .animation(.easeInOut(duration: 0.22), value: doubanHotTab)
+                            // Crossfade only — never animate the grid layout.
+                            .animation(.easeInOut(duration: 0.18), value: doubanHotTab)
+                        } else {
+                            emptySectionRow(
+                                icon: "film.stack",
+                                title: "豆瓣热门暂时没加载出来",
+                                message: "可能是网络或豆瓣接口暂时不可用，稍后再试。"
+                            ) {
+                                Task { await refreshDoubanHot(force: true) }
+                            }
                         }
                     }
 
@@ -224,7 +262,11 @@ struct HomeView: View {
                             spacing: 22
                         ) {
                             ForEach(showcaseItems) { item in
-                                PosterCard(item: item) {
+                                PosterCard(
+                                    item: item,
+                                    isFavorite: store.isFavorite(item),
+                                    onToggleFavorite: { store.toggleFavorite(item) }
+                                ) {
                                     withAnimation(.easeInOut(duration: 0.26)) {
                                         store.selectedMediaDetail = item
                                     }
@@ -232,6 +274,31 @@ struct HomeView: View {
                             }
                         }
                         .padding(.horizontal, 32)
+                    } else if store.settings.metadataMode == .tmdb && !store.tmdbAPIKey.isEmpty {
+                        // TMDB is configured but returned nothing (or is
+                        // still loading): show a real state instead of
+                        // silently dropping the whole section.
+                        sectionHeader(title: "本周热门", subtitle: "由你配置的 TMDB 接口实时加载") {
+                            EmptyView()
+                        }
+                        if store.isRefreshingHome || !hasAttemptedTrendingLoad {
+                            HStack(spacing: 10) {
+                                ProgressView().controlSize(.small)
+                                Text("正在加载本周热门…")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                            }
+                            .padding(.horizontal, 32)
+                            .padding(.vertical, 28)
+                        } else {
+                            emptySectionRow(
+                                icon: "chart.line.uptrend.xyaxis",
+                                title: "本周热门暂时没加载出来",
+                                message: "TMDB 接口没有返回榜单，检查网络或 Key 后重试。"
+                            ) {
+                                Task { await refreshTrending() }
+                            }
+                        }
                     }
                 }
                 .padding(.bottom, 120) // clearance for floating Liquid Glass bar
@@ -259,6 +326,46 @@ struct HomeView: View {
         .padding(.horizontal, 32)
         .padding(.top, 56)
         .padding(.bottom, 8)
+    }
+
+    /// Inline empty / failed state for a home section: icon, one line of
+    /// explanation and a retry button, matching the tracking empty states.
+    private func emptySectionRow(icon: String, title: String, message: String, retry: @escaping () -> Void) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: icon)
+                .font(.system(size: 22, weight: .light))
+                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                .frame(width: 44, height: 44)
+                .background(LightsOutTheme.subtleCard(for: scheme), in: .circle)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                Text(message)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+            }
+            Spacer()
+            Button {
+                retry()
+            } label: {
+                Label("重试", systemImage: "arrow.clockwise")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(16)
+        .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7)
+        )
+        .padding(.horizontal, 32)
+        .transition(.opacity)
     }
 
     private func sectionHeader<Trailing: View>(
@@ -296,10 +403,12 @@ struct HomeView: View {
         )
         store.homeBackdropItems = items
         store.isRefreshingHome = false
+        hasAttemptedTrendingLoad = true
     }
 
     private func refreshDoubanHot(force: Bool) async {
         if !force && !store.doubanHotMovies.isEmpty && !store.doubanHotTV.isEmpty {
+            hasAttemptedDoubanLoad = true
             return
         }
         store.isRefreshingDoubanHot = true
@@ -309,5 +418,6 @@ struct HomeView: View {
         if !m.isEmpty { store.doubanHotMovies = m }
         if !t.isEmpty { store.doubanHotTV = t }
         store.isRefreshingDoubanHot = false
+        hasAttemptedDoubanLoad = true
     }
 }

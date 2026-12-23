@@ -89,8 +89,17 @@ final class AppStore {
         seedEditableEndpointsIfNeeded()
 
         let currentVersion = AppVersionInfo.currentVersion
-        if settings.lastSeenVersion != currentVersion {
-            onboardingIsUpdateMode = (settings.lastSeenVersion != nil)
+        if let lastSeen = settings.lastSeenVersion {
+            // Only major/minor releases re-show the guide; patch releases
+            // just advance the marker silently.
+            if Self.majorMinor(of: lastSeen) != Self.majorMinor(of: currentVersion) {
+                onboardingIsUpdateMode = true
+                isOnboardingPresented = true
+            } else if lastSeen != currentVersion {
+                settings.lastSeenVersion = currentVersion
+                scheduleSave()
+            }
+        } else {
             isOnboardingPresented = true
         }
 
@@ -99,6 +108,29 @@ final class AppStore {
                 await self?.syncWithICloud(silent: true)
             }
         }
+
+        // Delayed, once-a-day silent update check. Runs well after launch
+        // so it never sits on the startup path; a found update only sets
+        // `availableUpdate` for the UI to surface, never a popup.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard let self, !Task.isCancelled else { return }
+            let defaults = UserDefaults.standard
+            let key = "lastSilentUpdateCheckAt"
+            if let last = defaults.object(forKey: key) as? Date,
+               Date().timeIntervalSince(last) < 24 * 60 * 60 {
+                return
+            }
+            defaults.set(Date(), forKey: key)
+            await self.checkForUpdates(silent: true)
+        }
+    }
+
+    /// "1.4.2" -> "1.4"; unparseable versions compare as themselves.
+    private static func majorMinor(of version: String) -> String {
+        let parts = version.split(separator: ".")
+        guard parts.count >= 2 else { return version }
+        return "\(parts[0]).\(parts[1])"
     }
 
     func markOnboardingSeen() {
@@ -443,12 +475,68 @@ final class AppStore {
         }
     }
 
+    func historyRecord(for itemID: String) -> WatchRecord? {
+        watchHistory.first(where: { $0.id == itemID })
+    }
+
+    /// At >=95% watched, or with under a minute left, the title counts as
+    /// finished: resuming into the credits is never what the user wants.
+    static func isFinished(positionSeconds: Double, durationSeconds: Double) -> Bool {
+        guard durationSeconds > 0, positionSeconds > 5 else { return false }
+        return positionSeconds / durationSeconds >= 0.95
+            || durationSeconds - positionSeconds < 60
+    }
+
     func resumePosition(for itemID: String, episodeID: String?) -> Double {
-        guard let record = watchHistory.first(where: { $0.id == itemID }) else { return 0 }
+        guard let record = historyRecord(for: itemID) else { return 0 }
         if let episodeID, let savedEp = record.episodeID, savedEp != episodeID {
             return 0
         }
+        if Self.isFinished(positionSeconds: record.positionSeconds, durationSeconds: record.durationSeconds) {
+            return 0
+        }
         return record.positionSeconds > 5 ? record.positionSeconds : 0
+    }
+
+    /// Cross-line resume: episode ids differ between source lines, so fall
+    /// back to matching by episode index (recovered from the saved item's
+    /// own episode list, or parsed from the saved episode title).
+    func resumePosition(for itemID: String, episode: MediaEpisode) -> Double {
+        guard let record = historyRecord(for: itemID) else { return 0 }
+        let exact = record.episodeID == episode.id
+        let sameIndex = Self.savedEpisodeIndex(in: record).map { $0 == episode.index } ?? false
+        guard exact || sameIndex else { return 0 }
+        if Self.isFinished(positionSeconds: record.positionSeconds, durationSeconds: record.durationSeconds) {
+            return 0
+        }
+        return record.positionSeconds > 5 ? record.positionSeconds : 0
+    }
+
+    static func savedEpisodeIndex(in record: WatchRecord) -> Int? {
+        if let episodeID = record.episodeID {
+            for line in record.item.sourceLines {
+                if let ep = line.episodes.first(where: { $0.id == episodeID }) {
+                    return ep.index
+                }
+            }
+        }
+        return record.episodeTitle.flatMap(episodeNumber(in:))
+    }
+
+    /// Extracts N from titles like "第12集", "EP12", "E12" or "12".
+    static func episodeNumber(in title: String) -> Int? {
+        let patterns = [#"第\s*(\d+)\s*[集话期]"#, #"(?i)\bEP?(\d{1,4})\b"#, #"^(\d{1,4})$"#]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(title.startIndex..., in: title)
+            if let match = regex.firstMatch(in: title, range: range),
+               match.numberOfRanges > 1,
+               let numberRange = Range(match.range(at: 1), in: title),
+               let value = Int(title[numberRange]), value > 0 {
+                return value
+            }
+        }
+        return nil
     }
 
     func removeHistory(id: String) {
@@ -472,12 +560,54 @@ final class AppStore {
 
     func showToast(_ message: String, isError: Bool = false) {
         toastTask?.cancel()
-        toastMessage = ToastItem(message: message, isError: isError)
+        let display = isError ? Self.friendlyErrorMessage(message) : message
+        toastMessage = ToastItem(message: display, isError: isError)
+        // Errors stay ~5s so they can actually be read; success is brief.
+        let seconds = isError ? 5.0 : 2.6
         toastTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.6))
+            try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
             self?.toastMessage = nil
         }
+    }
+
+    /// Maps raw URLError / AVFoundation English messages to plain Chinese,
+    /// keeping the original text appended for troubleshooting. Messages
+    /// that are already Chinese (no known English signature) pass through.
+    static func friendlyErrorMessage(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        let mapped: String?
+        if lower.contains("not connected to the internet")
+            || lower.contains("network connection was lost")
+            || lower.contains("could not connect")
+            || lower.contains("cannot find host")
+            || lower.contains("dns") {
+            mapped = "网络连接失败，请检查网络或代理后重试"
+        } else if lower.contains("timed out") || lower.contains("timeout") {
+            mapped = "请求超时，源站响应太慢，请稍后重试"
+        } else if lower.contains("401") || lower.contains("403")
+            || lower.contains("unauthorized") || lower.contains("forbidden")
+            || lower.contains("cookie") || lower.contains("token")
+            || lower.contains("login") || lower.contains("sign in") {
+            mapped = "登录可能已过期或源站拒绝了请求，请重新登录后重试"
+        } else if lower.contains("avfoundation") || lower.contains("core media")
+            || lower.contains("cannot open") || lower.contains("unsupported")
+            || lower.contains("codec") || lower.contains("-118")
+            || lower.contains("-126") {
+            mapped = "这个视频格式暂时无法播放，可换一条线路或用第三方播放器打开"
+        } else if lower.contains("429") || lower.contains("too many requests") {
+            mapped = "请求太频繁被源站限流，请稍等一会儿再试"
+        } else if lower.contains("500") || lower.contains("502")
+            || lower.contains("503") || lower.contains("server error") {
+            mapped = "源站服务暂时不可用，请稍后重试"
+        } else {
+            mapped = nil
+        }
+        guard let mapped else { return raw }
+        // Already-Chinese messages that merely mention e.g. HTTP 403 keep
+        // their wording; only append the original when it adds detail.
+        if raw.contains(mapped) { return raw }
+        return "\(mapped)（原文：\(raw)）"
     }
 
     func trackTempFileIDs(_ ids: [String]) {

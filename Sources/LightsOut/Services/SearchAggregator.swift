@@ -89,17 +89,21 @@ nonisolated struct SearchAggregator {
             }
         }
 
-        // Deduplicate by share URL or (source + title)
+        // Deduplicate by share URL or (source + title + year). The year is
+        // part of the key so same-named titles from different years (remakes,
+        // new seasons) are never merged into one another.
         var seen = Set<String>()
         let deduped = allResults.filter { item in
-            let key = item.shareURL ?? item.directPlayURL ?? "\(item.sourceName)::\(item.title)"
+            let key = item.shareURL ?? item.directPlayURL
+                ?? "\(item.sourceName)::\(item.cleanTitle)::\(item.year.map(String.init) ?? "unknown")"
             return seen.insert(key).inserted
         }
 
-        // Prioritize Quark + 4K/HDR/杜比
+        // Title/year relevance dominates; provider and quality only break
+        // ties between equally relevant results.
         let ranked = deduped.sorted { lhs, rhs in
-            let lScore = score(lhs)
-            let rScore = score(rhs)
+            let lScore = score(lhs, keyword: keyword)
+            let rScore = score(rhs, keyword: keyword)
             if lScore != rScore { return lScore > rScore }
             return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
         }
@@ -606,8 +610,44 @@ nonisolated struct SearchAggregator {
         return results
     }
 
-    private func score(_ result: NetdiskResult) -> Int {
+    /// Relevance-first ranking: an exact title match must always outrank a
+    /// merely-related 4K result, so title/year weights are an order of
+    /// magnitude above provider/quality weights.
+    private func score(_ result: NetdiskResult, keyword: String) -> Int {
         var total = 0
+
+        let query = Self.normalizedForMatch(keyword)
+        let clean = Self.normalizedForMatch(result.cleanTitle)
+        let raw = Self.normalizedForMatch(result.title)
+        if !query.isEmpty {
+            if clean == query || raw == query {
+                total += 1000
+            } else if clean.hasPrefix(query) {
+                total += 650
+            } else if clean.contains(query) {
+                total += 450
+            } else if raw.contains(query) {
+                total += 300
+            } else if query.contains(clean), clean.count >= 2 {
+                total += 180
+            }
+            // Shorter clean titles are closer to the query (fewer suffixes
+            // like 解说/合集), so they edge out longer ones at equal match.
+            if clean.contains(query) {
+                total += max(0, 60 - clean.count * 2)
+            }
+        }
+
+        // A year typed in the query is a strong intent signal: matching
+        // year jumps up, a different known year drops below unknown.
+        if let queryYear = Self.year(in: keyword) {
+            if result.year == queryYear {
+                total += 350
+            } else if result.year != nil {
+                total -= 250
+            }
+        }
+
         if result.provider == .quark { total += 50 }
         if result.qualityTags.contains("4K") { total += 20 }
         if result.qualityTags.contains("原画") { total += 15 }
@@ -616,6 +656,22 @@ nonisolated struct SearchAggregator {
         if result.qualityTags.contains("1080P") { total += 5 }
         if result.qualityTags.contains("全集") { total += 4 }
         return total
+    }
+
+    /// Lowercases and strips spaces/punctuation so "三 体：" matches "三体".
+    private static func normalizedForMatch(_ text: String) -> String {
+        let kept = text.lowercased().unicodeScalars.filter {
+            CharacterSet.alphanumerics.contains($0)
+        }
+        return String(String.UnicodeScalarView(kept))
+    }
+
+    private static func year(in text: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: #"(19|20)\d{2}"#) else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              let yearRange = Range(match.range, in: text) else { return nil }
+        return Int(text[yearRange])
     }
 }
 
