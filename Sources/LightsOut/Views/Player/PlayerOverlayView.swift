@@ -41,6 +41,7 @@ struct PlayerOverlayView: View {
     @State private var danmakuStatusText: String?
 
     // Subtitle state
+    @State private var subtitleEnabled: Bool = true
     @State private var activeSubtitle: SubtitleTrack?
     @State private var isSubtitlePanelOpen: Bool = false
     @State private var subtitleQuery: String = ""
@@ -90,7 +91,7 @@ struct PlayerOverlayView: View {
 
             // Subtitle overlay
             SubtitleOverlayView(
-                track: activeSubtitle,
+                track: subtitleEnabled ? activeSubtitle : nil,
                 currentTime: currentTime,
                 config: store.settings.subtitle
             )
@@ -214,6 +215,7 @@ struct PlayerOverlayView: View {
         }
         .onAppear {
             danmakuEnabled = store.settings.danmaku.isEnabledByDefault
+            subtitleEnabled = store.settings.subtitle.isEnabledByDefault
             danmakuQuery = session.item.title
             subtitleQuery = session.item.title
             setupTimeObserver()
@@ -625,6 +627,9 @@ struct PlayerOverlayView: View {
                     .font(.system(size: 18, weight: .bold))
                 Spacer()
                 if activeSubtitle != nil {
+                    Toggle("显示", isOn: $subtitleEnabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                     Button("移除当前字幕") { activeSubtitle = nil }
                         .foregroundStyle(.red)
                 }
@@ -904,6 +909,7 @@ struct PlayerOverlayView: View {
                         cues: cues,
                         sourceName: "拖入文件"
                     )
+                    subtitleEnabled = true
                     store.showToast("已加载字幕：\(url.lastPathComponent)（\(cues.count) 行）")
                 } else if ext == "xml" || ext == "json" {
                     let parsed = ext == "json"
@@ -1126,6 +1132,7 @@ struct PlayerOverlayView: View {
                 assrtAPIKey: subCred.assrtKey
             )
             activeSubtitle = track
+            subtitleEnabled = true
             subtitleStatusText = "已加载字幕：\(track.title)（\(track.cues.count) 行）"
         } catch {
             subtitleStatusText = "加载字幕失败：\(error.localizedDescription)"
@@ -1152,6 +1159,7 @@ struct PlayerOverlayView: View {
             cues: cues,
             sourceName: "本地文件"
         )
+        subtitleEnabled = true
         subtitleStatusText = "已加载本地字幕（\(cues.count) 行）"
     }
 }

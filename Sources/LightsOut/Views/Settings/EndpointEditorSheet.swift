@@ -1,6 +1,18 @@
 import AppKit
 import SwiftUI
 
+private struct EndpointPreset: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let name: String
+    let baseURL: String
+    let kind: String
+    let applyURL: String
+    let applyLabel: String
+    let requiresAuth: Bool
+}
+
 struct EndpointEditorSheet: View {
     let category: EndpointCategory
     let existing: CustomEndpointConfig?
@@ -18,11 +30,81 @@ struct EndpointEditorSheet: View {
     @State private var appID: String = ""
     @State private var appSecret: String = ""
     @State private var showAdvanced: Bool = false
+    @State private var selectedPresetID: String?
+
+    private var presets: [EndpointPreset] {
+        switch category {
+        case .metadata:
+            return [
+                EndpointPreset(
+                    id: "tmdb",
+                    title: "TMDB 官方",
+                    subtitle: "超清横版大图与每周热门榜单",
+                    name: "TMDB 接口",
+                    baseURL: "https://api.themoviedb.org/3",
+                    kind: "tmdb",
+                    applyURL: "https://www.themoviedb.org/settings/api",
+                    applyLabel: "去申请",
+                    requiresAuth: true
+                )
+            ]
+        case .danmaku:
+            return [
+                EndpointPreset(
+                    id: "danmu_api",
+                    title: "danmu_api",
+                    subtitle: "多平台聚合，支持免费部署 Cloudflare / Vercel / Docker",
+                    name: "danmu_api",
+                    baseURL: "",
+                    kind: "danmaku",
+                    applyURL: "https://github.com/huangxd-/danmu_api",
+                    applyLabel: "去部署",
+                    requiresAuth: false
+                ),
+                EndpointPreset(
+                    id: "dandanplay",
+                    title: "弹弹play 开放平台",
+                    subtitle: "官方接口需在 DevCenter 申请 AppId / AppSecret",
+                    name: "弹弹play",
+                    baseURL: "https://api.dandanplay.net",
+                    kind: "danmaku",
+                    applyURL: "https://dev.dandanplay.com/Center",
+                    applyLabel: "去申请",
+                    requiresAuth: true
+                )
+            ]
+        case .subtitle:
+            return [
+                EndpointPreset(
+                    id: "assrt",
+                    title: "射手网（伪）",
+                    subtitle: "中文字幕检索友好",
+                    name: "射手网",
+                    baseURL: "https://api.assrt.net/v1",
+                    kind: "assrt",
+                    applyURL: "https://assrt.net/usercp.php",
+                    applyLabel: "去申请",
+                    requiresAuth: true
+                ),
+                EndpointPreset(
+                    id: "opensubtitles",
+                    title: "OpenSubtitles",
+                    subtitle: "全球多语种字幕库",
+                    name: "OpenSubtitles",
+                    baseURL: "https://api.opensubtitles.com/api/v1",
+                    kind: "opensubtitles",
+                    applyURL: "https://www.opensubtitles.com/en/consumers",
+                    applyLabel: "去申请",
+                    requiresAuth: true
+                )
+            ]
+        }
+    }
 
     private var sheetTitle: String {
         let prefix = existing == nil ? "添加" : "编辑"
         switch category {
-        case .metadata: return "\(prefix)海报墙接口"
+        case .metadata: return "\(prefix)海报接口"
         case .danmaku: return "\(prefix)弹幕接口"
         case .subtitle: return "\(prefix)字幕接口"
         }
@@ -31,21 +113,86 @@ struct EndpointEditorSheet: View {
     private var urlPlaceholder: String {
         switch category {
         case .metadata: return "https://api.themoviedb.org/3"
-        case .danmaku: return "https://你的弹幕服务地址"
+        case .danmaku:
+            return selectedPresetID == "danmu_api"
+                ? "https://你的域名/你的TOKEN"
+                : "https://你的弹幕服务地址"
         case .subtitle: return kind == "assrt" ? "https://api.assrt.net/v1" : "https://api.opensubtitles.com/api/v1"
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             Text(sheetTitle)
                 .font(.system(size: 18, weight: .bold))
+
+            if !presets.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("常用示例（点一下自动填入）")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+
+                    ForEach(presets) { preset in
+                        let normalizedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                        let normalizedPreset = preset.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                        let isSelected = selectedPresetID == preset.id || (!normalizedPreset.isEmpty && normalizedBase == normalizedPreset)
+                        HStack(spacing: 10) {
+                            Button {
+                                applyPreset(preset)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "plus.circle")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(isSelected ? LightsOutTheme.accent : .secondary)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(preset.title)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                        Text(preset.subtitle)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 8)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if let url = URL(string: preset.applyURL) {
+                                Link(destination: url) {
+                                    HStack(spacing: 3) {
+                                        Text(preset.applyLabel)
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                    }
+                                    .foregroundStyle(LightsOutTheme.accent)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 22)
+                                    .background(LightsOutTheme.accent.opacity(0.12), in: .capsule)
+                                }
+                                .help("打开 \(preset.title) 页面")
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            (isSelected ? LightsOutTheme.accent.opacity(0.08) : Color.primary.opacity(0.04)),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(isSelected ? LightsOutTheme.accent.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 0.8)
+                        )
+                    }
+                }
+            }
 
             Form {
                 if category == .subtitle {
                     Picker("接口类型", selection: $kind) {
-                        Text("OpenSubtitles 兼容").tag("opensubtitles")
                         Text("射手网兼容").tag("assrt")
+                        Text("OpenSubtitles 兼容").tag("opensubtitles")
                     }
                     .onChange(of: kind) { _, newKind in
                         guard existing == nil else { return }
@@ -82,7 +229,7 @@ struct EndpointEditorSheet: View {
                     SecureField(
                         "密钥",
                         text: $apiKey,
-                        prompt: Text(category == .metadata ? "API Key / Token（可选）" : "API Key / Token")
+                        prompt: Text("API Key / Token")
                     )
                 }
 
@@ -135,14 +282,29 @@ struct EndpointEditorSheet: View {
                 switch category {
                 case .metadata:
                     kind = "tmdb"
-                    baseURL = "https://api.themoviedb.org/3"
+                    baseURL = ""
                 case .danmaku:
                     kind = "danmaku"
+                    baseURL = ""
                 case .subtitle:
-                    kind = "opensubtitles"
-                    baseURL = "https://api.opensubtitles.com/api/v1"
+                    kind = "assrt"
+                    baseURL = ""
                 }
             }
+        }
+    }
+
+    private func applyPreset(_ preset: EndpointPreset) {
+        selectedPresetID = preset.id
+        kind = preset.kind
+        name = preset.name
+        if !preset.baseURL.isEmpty {
+            baseURL = preset.baseURL
+        } else if baseURL == "https://api.dandanplay.net" {
+            baseURL = ""
+        }
+        if category == .danmaku {
+            showAdvanced = preset.requiresAuth
         }
     }
 }

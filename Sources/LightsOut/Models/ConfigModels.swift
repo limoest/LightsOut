@@ -160,6 +160,7 @@ struct SubtitleConfig: Hashable, Codable, Sendable {
     var openSubtitlesBaseURL: String = "https://api.opensubtitles.com/api/v1"
     var assrtBaseURL: String = "https://api.assrt.net/v1"
     var endpoints: [CustomEndpointConfig] = []
+    var isEnabledByDefault: Bool = true
     var preferredLanguage: String = "zh-cn"
     var fontSize: Double = 24
     var offsetSeconds: Double = 0.0
@@ -173,6 +174,7 @@ struct SubtitleConfig: Hashable, Codable, Sendable {
         openSubtitlesBaseURL = try c.decodeIfPresent(String.self, forKey: .openSubtitlesBaseURL) ?? "https://api.opensubtitles.com/api/v1"
         assrtBaseURL = try c.decodeIfPresent(String.self, forKey: .assrtBaseURL) ?? "https://api.assrt.net/v1"
         endpoints = try c.decodeIfPresent([CustomEndpointConfig].self, forKey: .endpoints) ?? []
+        isEnabledByDefault = try c.decodeIfPresent(Bool.self, forKey: .isEnabledByDefault) ?? true
         preferredLanguage = try c.decodeIfPresent(String.self, forKey: .preferredLanguage) ?? "zh-cn"
         fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 24
         offsetSeconds = try c.decodeIfPresent(Double.self, forKey: .offsetSeconds) ?? 0.0
@@ -258,15 +260,15 @@ enum AppVersionInfo {
     static let githubURL = "https://github.com/limoest/LightsOut"
 
     static let currentVersion: String = {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.1"
     }()
 
     static let releaseNotes: [String] = [
-        "深色 / 浅色与「跟随系统」实时联动，自动感知系统外观切换。",
-        "首页新增免登录「豆瓣热门（电影 / 剧集）」与高清通透大海报墙。",
-        "「我的」账号卡片支持夸克与豆瓣头像同步，操作精简为极简图标与统一对齐布局。",
-        "「追剧」支持排序切换，详情页自动补全豆瓣剧情简介与双语原名。",
-        "「搜索源」支持一键粘贴导入，并在多源场景下可在搜索框直接切换来源。"
+        "修复 iCloud 同步与恢复时可能丢失 API 密钥和接口配置的问题，支持恢复前预览备份摘要与「缺少密钥」提示。",
+        "修复检查更新因 GitHub API 匿名限流提示「请求过于频繁」的问题，改为免限流跳转检测。",
+        "修复首次使用引导页底部按钮被裁切的问题，并统一「我的」中搜索 / 海报 / 弹幕 / 字幕的编号引导样式。",
+        "接口添加弹窗内置常用示例与一键申请/部署链接（danmu_api、弹弹play DevCenter、射手网、OpenSubtitles、TMDB）。",
+        "字幕新增「默认开启字幕」与播放器内显示开关，精简设置页文案与豆瓣 ID 输入框宽度。"
     ]
 }
 

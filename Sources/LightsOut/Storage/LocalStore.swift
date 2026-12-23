@@ -301,14 +301,34 @@ final class AppStore {
                 let secret = endpointSecret(for: ep.id, field: "key")
                 if ep.kind == "assrt" {
                     resolvedConfig.assrtBaseURL = ep.baseURL
-                    assrtKey = secret
+                    assrtKey = secret.isEmpty ? assrtAPIKey : secret
                 } else {
                     resolvedConfig.openSubtitlesBaseURL = ep.baseURL
-                    osKey = secret
+                    osKey = secret.isEmpty ? openSubtitlesAPIKey : secret
                 }
             }
         }
         return (resolvedConfig, osKey, assrtKey)
+    }
+
+    func hasMissingSecret(for endpoint: CustomEndpointConfig) -> Bool {
+        guard endpoint.isEnabled else { return false }
+        let key = endpointSecret(for: endpoint.id, field: "key")
+        switch endpoint.kind.lowercased() {
+        case "tmdb":
+            return key.isEmpty && tmdbAPIKey.isEmpty
+        case "assrt":
+            return key.isEmpty && assrtAPIKey.isEmpty
+        case "opensubtitles":
+            return key.isEmpty && openSubtitlesAPIKey.isEmpty
+        default:
+            return false
+        }
+    }
+
+    private func missingEndpointSecretNames() -> [String] {
+        let all = settings.metadataEndpoints + settings.subtitle.endpoints
+        return all.filter { hasMissingSecret(for: $0) }.map(\.name)
     }
 
     private func seedEditableEndpointsIfNeeded() {
@@ -455,11 +475,19 @@ final class AppStore {
         }
     }
 
+    func peekICloudBackup() async throws -> ICloudBackupSummary {
+        let config = settings.iCloudSync
+        return try await Task.detached(priority: .userInitiated) {
+            try ICloudSyncService().peek(config: config)
+        }.value
+    }
+
     func syncWithICloud(silent: Bool = false) async {
         guard !isSyncingICloud else { return }
         isSyncingICloud = true
         defer { isSyncingICloud = false }
 
+        let config = settings.iCloudSync
         let localSnapshot = PersistedState(
             settings: settings,
             favorites: favorites,
@@ -469,15 +497,17 @@ final class AppStore {
             quarkProfile: quarkProfile,
             tempFileIDs: tempFileIDs
         )
-        let localSecrets = settings.iCloudSync.includeSecrets ? KeychainStore.exportAll() : [:]
-        let service = ICloudSyncService()
+        let localSecrets = config.includeSecrets ? KeychainStore.exportAll() : [:]
 
         do {
-            let outcome = try service.sync(
-                localState: localSnapshot,
-                localSecrets: localSecrets,
-                config: settings.iCloudSync
-            )
+            let outcome = try await Task.detached(priority: .userInitiated) {
+                try ICloudSyncService().sync(
+                    localState: localSnapshot,
+                    localSecrets: localSecrets,
+                    config: config
+                )
+            }.value
+
             let prevAuto = settings.iCloudSync
             settings = outcome.mergedState.settings
             settings.iCloudSync.isEnabled = prevAuto.isEnabled
@@ -489,17 +519,24 @@ final class AppStore {
             watchHistory = outcome.mergedState.watchHistory
             doubanEntries = outcome.mergedState.doubanEntries
             doubanProfile = outcome.mergedState.doubanProfile
+            tempFileIDs = outcome.mergedState.tempFileIDs
             if let mergedQuark = outcome.mergedState.quarkProfile {
                 quarkProfile = mergedQuark
             }
 
-            if let mergedSecrets = outcome.mergedSecrets, settings.iCloudSync.includeSecrets {
+            if let mergedSecrets = outcome.mergedSecrets, prevAuto.includeSecrets {
                 KeychainStore.importAll(mergedSecrets)
                 reloadSecretsFromKeychain()
-        seedEditableEndpointsIfNeeded()
+                seedEditableEndpointsIfNeeded()
             }
+            flushSaveImmediately()
             if !silent {
-                showToast("iCloud 数据同步完成")
+                let missing = missingEndpointSecretNames()
+                if !missing.isEmpty && !prevAuto.includeSecrets {
+                    showToast("已同步，但「\(missing.joined(separator: "、"))」缺少密钥（可开启「同步登录凭证与密钥」）", isError: true)
+                } else {
+                    showToast("iCloud 数据同步完成")
+                }
             }
         } catch {
             settings.iCloudSync.lastStatus = "失败"
@@ -514,6 +551,7 @@ final class AppStore {
         isSyncingICloud = true
         defer { isSyncingICloud = false }
 
+        let config = settings.iCloudSync
         let localSnapshot = PersistedState(
             settings: settings,
             favorites: favorites,
@@ -523,36 +561,46 @@ final class AppStore {
             quarkProfile: quarkProfile,
             tempFileIDs: tempFileIDs
         )
-        let localSecrets = settings.iCloudSync.includeSecrets ? KeychainStore.exportAll() : [:]
-        let service = ICloudSyncService()
+        let localSecrets = config.includeSecrets ? KeychainStore.exportAll() : [:]
 
         do {
-            let outcome = try service.push(
-                localState: localSnapshot,
-                localSecrets: localSecrets,
-                config: settings.iCloudSync
-            )
+            let outcome = try await Task.detached(priority: .userInitiated) {
+                try ICloudSyncService().push(
+                    localState: localSnapshot,
+                    localSecrets: localSecrets,
+                    config: config
+                )
+            }.value
             settings.iCloudSync.lastSyncedAt = outcome.syncedAt
             settings.iCloudSync.lastStatus = "已同步到 iCloud"
-            showToast("已同步到 iCloud 云盘")
+            flushSaveImmediately()
+            if config.includeSecrets {
+                showToast("已同步到 iCloud 云盘（含 \(outcome.storedSecretCount) 项密钥与凭证）")
+            } else {
+                showToast("已同步到 iCloud 云盘（未上传本机密钥）")
+            }
         } catch {
             settings.iCloudSync.lastStatus = "失败"
             showToast(error.localizedDescription, isError: true)
         }
     }
 
-    func restoreFromICloud() async {
+    func restoreFromICloud(includeSecrets overrideIncludeSecrets: Bool? = nil) async {
         guard !isSyncingICloud else { return }
         isSyncingICloud = true
         defer { isSyncingICloud = false }
 
-        let service = ICloudSyncService()
+        let config = settings.iCloudSync
         do {
-            let outcome = try service.pull(config: settings.iCloudSync)
+            let outcome = try await Task.detached(priority: .userInitiated) {
+                try ICloudSyncService().pull(config: config)
+            }.value
+
+            let shouldRestoreSecrets = overrideIncludeSecrets ?? config.includeSecrets
             let prevICloud = settings.iCloudSync
             settings = outcome.remoteState.settings
             settings.iCloudSync.isEnabled = prevICloud.isEnabled
-            settings.iCloudSync.includeSecrets = prevICloud.includeSecrets
+            settings.iCloudSync.includeSecrets = shouldRestoreSecrets ? true : prevICloud.includeSecrets
             settings.iCloudSync.customFolderPath = prevICloud.customFolderPath
             settings.iCloudSync.lastSyncedAt = Date()
             settings.iCloudSync.lastStatus = "已从 iCloud 恢复"
@@ -560,15 +608,29 @@ final class AppStore {
             watchHistory = outcome.remoteState.watchHistory
             doubanEntries = outcome.remoteState.doubanEntries
             doubanProfile = outcome.remoteState.doubanProfile
+            tempFileIDs = outcome.remoteState.tempFileIDs
             if let remoteQuark = outcome.remoteState.quarkProfile {
                 quarkProfile = remoteQuark
             }
-            if let remoteSecrets = outcome.remoteSecrets, settings.iCloudSync.includeSecrets {
+
+            var restoredSecretCount = 0
+            if shouldRestoreSecrets, let remoteSecrets = outcome.remoteSecrets {
+                restoredSecretCount = remoteSecrets.values.filter { !$0.isEmpty }.count
                 KeychainStore.importAll(remoteSecrets)
                 reloadSecretsFromKeychain()
-        seedEditableEndpointsIfNeeded()
+                seedEditableEndpointsIfNeeded()
             }
-            showToast("已从 iCloud 恢复数据（\(outcome.updatedAt.formatted(date: .abbreviated, time: .shortened))）")
+            flushSaveImmediately()
+
+            let timeText = outcome.updatedAt.formatted(date: .abbreviated, time: .shortened)
+            let missing = missingEndpointSecretNames()
+            if restoredSecretCount == 0 && !missing.isEmpty {
+                showToast("已恢复配置（\(timeText)），但备份未含密钥：「\(missing.joined(separator: "、"))」需重新填写", isError: true)
+            } else if restoredSecretCount > 0 {
+                showToast("已从 iCloud 恢复全部数据与 \(restoredSecretCount) 项凭证（\(timeText)）")
+            } else {
+                showToast("已从 iCloud 恢复数据（\(timeText)）")
+            }
         } catch {
             settings.iCloudSync.lastStatus = "恢复失败"
             showToast(error.localizedDescription, isError: true)

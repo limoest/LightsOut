@@ -26,6 +26,18 @@ enum UpdateCheckOutcome: Sendable, Equatable {
     case failed(String)
 }
 
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 nonisolated struct UpdateChecker {
     let repo: String
 
@@ -34,6 +46,94 @@ nonisolated struct UpdateChecker {
     }
 
     func checkLatest(currentVersion: String = AppVersionInfo.currentVersion) async -> UpdateCheckOutcome {
+        // 1. Primary path: GitHub's `releases/latest` redirect does NOT consume the
+        //    strict 60 req/hr unauthenticated `api.github.com` quota (which frequently
+        //    403s on shared Wi-Fi / proxy IPs).
+        if let webOutcome = await checkViaWebRedirect(currentVersion: currentVersion) {
+            switch webOutcome {
+            case .upToDate, .noReleasePublished, .updateAvailable:
+                return webOutcome
+            case .failed:
+                break
+            }
+        }
+
+        // 2. Fallback: REST API JSON
+        return await checkViaRESTAPI(currentVersion: currentVersion)
+    }
+
+    private func checkViaWebRedirect(currentVersion: String) async -> UpdateCheckOutcome? {
+        guard let url = URL(string: "https://github.com/\(repo)/releases/latest") else {
+            return .failed("仓库地址配置无效")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 10
+        request.setValue("LightsOut/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let session = URLSession(configuration: .ephemeral, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return nil }
+            if http.statusCode == 404 {
+                return .noReleasePublished
+            }
+            guard (300...399).contains(http.statusCode),
+                  let location = http.value(forHTTPHeaderField: "Location") else {
+                return nil
+            }
+            guard let tag = Self.parseTag(fromRedirectLocation: location) else {
+                if location.hasSuffix("/releases") || location.contains("/releases?") {
+                    return .noReleasePublished
+                }
+                return nil
+            }
+            let version = Self.normalizeVersion(tag)
+            guard Self.isVersion(version, newerThan: currentVersion) else {
+                return .upToDate(current: currentVersion)
+            }
+
+            // Newer version found: try REST API for rich release notes, otherwise fall back
+            // to `expanded_assets` HTML so users still get the direct DMG download URL.
+            if case let .updateAvailable(detailed) = await checkViaRESTAPI(currentVersion: currentVersion) {
+                return .updateAvailable(detailed)
+            }
+
+            let dmgURL = await fetchDMGDownloadURL(forTag: tag, currentVersion: currentVersion)
+            let htmlURL = "https://github.com/\(repo)/releases/tag/\(tag)"
+            return .updateAvailable(GitHubReleaseInfo(
+                tagName: tag,
+                version: version,
+                name: "关灯 \(tag)",
+                body: "",
+                htmlURL: htmlURL,
+                dmgDownloadURL: dmgURL,
+                publishedAtText: nil
+            ))
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private func fetchDMGDownloadURL(forTag tag: String, currentVersion: String) async -> String? {
+        guard let url = URL(string: "https://github.com/\(repo)/releases/expanded_assets/\(tag)") else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        request.setValue("LightsOut/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let html = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return Self.parseDMGURL(fromExpandedAssetsHTML: html)
+    }
+
+    private func checkViaRESTAPI(currentVersion: String) async -> UpdateCheckOutcome {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else {
             return .failed("仓库地址配置无效")
         }
@@ -48,7 +148,7 @@ nonisolated struct UpdateChecker {
                 if http.statusCode == 404 {
                     return .noReleasePublished
                 }
-                if http.statusCode == 403 {
+                if http.statusCode == 403 || http.statusCode == 429 {
                     return .failed("GitHub 请求过于频繁，请稍后再试")
                 }
                 if http.statusCode >= 400 {
@@ -65,6 +165,27 @@ nonisolated struct UpdateChecker {
         } catch {
             return .failed(error.localizedDescription)
         }
+    }
+
+    static func parseTag(fromRedirectLocation location: String) -> String? {
+        guard let range = location.range(of: "/releases/tag/") else { return nil }
+        let after = location[range.upperBound...]
+        let raw = after.split(separator: "?").first.map(String.init) ?? String(after)
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed.removingPercentEncoding ?? trimmed
+    }
+
+    static func parseDMGURL(fromExpandedAssetsHTML html: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"href="(/[^"]+/releases/download/[^"]+\.dmg)""#, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+        guard let match = regex.firstMatch(in: html, range: nsRange),
+              let pathRange = Range(match.range(at: 1), in: html) else {
+            return nil
+        }
+        return "https://github.com\(html[pathRange])"
     }
 
     static func parseReleaseJSON(data: Data) -> GitHubReleaseInfo? {

@@ -1,6 +1,33 @@
-# 关灯（LightsOut）
+<p align="center">
+  <img src="./Resources/AppIcon.png" alt="关灯 LightsOut" width="128" height="128" />
+</p>
 
-一款简洁、免费、无广告的原生 macOS 影视海报墙与网盘播放器，专为 Apple Silicon Mac 打造。
+<h1 align="center">关灯（LightsOut）</h1>
+
+<p align="center">
+  一款简洁、免费、无广告的原生 macOS 影视海报墙与网盘播放器，专为 Apple Silicon Mac 打造。
+</p>
+
+<p align="center">
+  <a href="https://github.com/limoest/LightsOut/releases/latest">
+    <img src="https://img.shields.io/github/v/release/limoest/LightsOut?color=F59E0B&label=Release" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/macOS-26%2B%20Apple%20Silicon-111827" alt="macOS 26+" />
+  <img src="https://img.shields.io/badge/Swift-6.2-F05138" alt="Swift 6.2" />
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/github/license/limoest/LightsOut?color=3B82F6" alt="MIT License" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/limoest/LightsOut/releases/download/v1.4.1/LightsOut-v1.4.1-arm64.dmg"><strong>下载最新 DMG（v1.4.1）</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/limoest/LightsOut/releases">所有版本</a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/limoest/LightsOut/issues">问题反馈</a>
+</p>
+
+---
 
 ## 特性一览
 
@@ -8,8 +35,8 @@
 - **原生液态玻璃交互**：无侧边栏的底部悬浮玻璃胶囊导航（不透明度可实时调节），支持深色 / 浅色与「跟随系统」实时切换。
 - **我的网盘与追剧**：支持夸克网盘文件浏览、搜索、原画直链播放与临时转存自动清理；支持切换主流网盘并同步豆瓣「想看 / 在看 / 看过」与头像。
 - **可插拔聚合搜索**：聚焦式搜索框（`⌘K`），支持一键粘贴导入第三方网盘聚合接口或通用 CMS JSON，多源并发搜片并可随时切换来源；也支持直接粘贴夸克分享链接解析选集。
-- **内置播放器 + 弹幕 + 字幕**：支持倍速、选集连播、60fps 流畅弹幕渲染、本地拖入 `.srt / .ass / .vtt` 字幕与 `.xml` 弹幕，并支持一键「用第三方打开」调用本机其他播放器。
-- **零账号门槛 iCloud 同步**：通过系统 iCloud 云盘自动合并观看进度、追剧收藏与配置；所有登录凭证与密钥仅保存在本机 `~/Library/Application Support/LightsOut/secrets.json`（`0600` 仅当前用户可读）。
+- **内置播放器 + 弹幕 + 字幕**：支持倍速、选集连播、60fps 流畅弹幕渲染、本地拖入 `.srt / .ass / .vtt` 字幕与 `.xml / .json` 弹幕，支持默认开启弹幕与默认开启字幕，并支持一键「用第三方打开」调用本机其他播放器。
+- **零账号门槛 iCloud 同步**：通过系统 iCloud 云盘自动合并观看进度、追剧收藏、接口配置与可选密钥；所有登录凭证与密钥仅保存在本机 `~/Library/Application Support/LightsOut/secrets.json`（`0600` 仅当前用户可读）。
 
 ## 快捷键
 
@@ -36,7 +63,7 @@ SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk swift test
 # 编译并打包 dist/关灯.app
 ./scripts/build_app.sh
 
-# 打包可分发的 DMG 安装镜像（dist/关灯-v1.4.0-arm64.dmg）
+# 打包可分发的 DMG 安装镜像（dist/关灯-v1.4.1-arm64.dmg）
 ./scripts/build_dmg.sh
 ```
 

@@ -16,6 +16,7 @@ struct SettingsView: View {
     @State private var quickImportText: String = ""
     @State private var showSourceGuide: Bool = false
     @State private var showICloudRestoreConfirm: Bool = false
+    @State private var pendingBackupSummary: ICloudBackupSummary?
 
     private let aggregator = SearchAggregator()
     private let doubanGreen = Color(red: 0.20, green: 0.72, blue: 0.44)
@@ -30,9 +31,6 @@ struct SettingsView: View {
                         .font(.system(size: 32, weight: .bold))
                         .tracking(-0.6)
                         .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                    Text("所有账号凭证与密钥仅保存在你的本机私密配置中（仅当前用户可读），绝不上传任何第三方。")
-                        .font(.system(size: 13))
-                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
                 }
                 .padding(.top, 46)
 
@@ -108,7 +106,7 @@ struct SettingsView: View {
                     .padding(16)
 
                     Divider().opacity(0.4).padding(.horizontal, 16)
-                    settingRow(title: "默认网盘", subtitle: "也可在「我的网盘」标题旁点小箭头随时切换") {
+                    settingRow(title: "默认网盘") {
                         Menu {
                             ForEach(CloudDriveProvider.supportedDrives) { provider in
                                 Button {
@@ -147,7 +145,7 @@ struct SettingsView: View {
                 }
 
                 // 1b. Douban Account & All-Status Sync Card
-                sectionTitle("豆瓣影视同步")
+                sectionTitle("豆瓣")
                 RoundedGroupedCard {
                     HStack(spacing: 14) {
                         accountAvatarView(
@@ -168,7 +166,7 @@ struct SettingsView: View {
                                 }
                             }
                             if let profile = store.doubanProfile, let synced = profile.lastSyncedAt {
-                                Text("想看 \(profile.wishCount) · 在看 \(profile.watchingCount) · 看过 \(profile.watchedCount) · \(synced.formatted(.relative(presentation: .named)))")
+                                Text("同步于 \(synced.formatted(.relative(presentation: .named)))")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
                             } else {
@@ -214,9 +212,10 @@ struct SettingsView: View {
 
                     settingRow(title: "豆瓣 ID", subtitle: "填 ID 可免登录同步公开记录；私密记录请先点上方登录") {
                         HStack(spacing: 8) {
-                            TextField("输入豆瓣 ID", text: $bindableStore.settings.doubanUserID)
+                            TextField("豆瓣 ID", text: $bindableStore.settings.doubanUserID)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 156)
+                                .monospacedDigit()
+                                .frame(width: 112)
                             iconLinkButton(
                                 urlString: "https://www.douban.com/mine/",
                                 tint: doubanGreen,
@@ -263,7 +262,7 @@ struct SettingsView: View {
                 }
 
                 // 3. Playback & External Player (ZERO vendor names!)
-                sectionTitle("播放与第三方打开")
+                sectionTitle("播放")
                 RoundedGroupedCard {
                     settingRow(title: "优先最高画质 / 原画", subtitle: "播放网盘视频时默认尝试原画直链与最高码率档位") {
                         Toggle("", isOn: $bindableStore.settings.preferHighestQuality)
@@ -302,7 +301,7 @@ struct SettingsView: View {
                 }
 
                 // 3b. iCloud Drive Sync
-                sectionTitle("iCloud 数据同步")
+                sectionTitle("iCloud")
                 RoundedGroupedCard {
                     settingRow(
                         title: "开启自动同步",
@@ -318,32 +317,6 @@ struct SettingsView: View {
                                     Task { await store.syncWithICloud(silent: false) }
                                 }
                             }
-                    }
-                    Divider().opacity(0.4).padding(.horizontal, 16)
-                    settingRow(
-                        title: "备份与恢复",
-                        subtitle: "把当前设备的数据写入 iCloud，或将云端备份恢复到这台 Mac"
-                    ) {
-                        HStack(spacing: 8) {
-                            Button {
-                                Task { await store.pushToICloud() }
-                            } label: {
-                                Label(store.isSyncingICloud ? "处理中…" : "同步到 iCloud", systemImage: "icloud.and.arrow.up")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(LightsOutTheme.accent)
-                            .controlSize(.small)
-                            .disabled(store.isSyncingICloud)
-
-                            Button {
-                                showICloudRestoreConfirm = true
-                            } label: {
-                                Label("从 iCloud 恢复", systemImage: "icloud.and.arrow.down")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(store.isSyncingICloud)
-                        }
                     }
                     Divider().opacity(0.4).padding(.horizontal, 16)
                     settingRow(
@@ -369,18 +342,52 @@ struct SettingsView: View {
                     }
                     Divider().opacity(0.4).padding(.horizontal, 16)
                     settingRow(
-                        title: "同时同步登录凭证与密钥",
+                        title: "同步登录凭证与密钥",
                         subtitle: "默认关闭更安全；开启后会随同步文件一起放到你的私人 iCloud 云盘"
                     ) {
                         Toggle("", isOn: $bindableStore.settings.iCloudSync.includeSecrets)
                             .labelsHidden()
                             .tint(LightsOutTheme.accent)
+                            .onChange(of: store.settings.iCloudSync.includeSecrets) { _, newValue in
+                                guard newValue else { return }
+                                if store.settings.iCloudSync.isEnabled {
+                                    Task { await store.syncWithICloud(silent: false) }
+                                } else {
+                                    store.showToast("已开启，点击「同步到 iCloud」即可备份密钥与凭证")
+                                }
+                            }
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "备份与恢复",
+                        subtitle: "把当前设备的数据写入 iCloud，或将云端备份恢复到这台 Mac"
+                    ) {
+                        HStack(spacing: 8) {
+                            Button {
+                                Task { await store.pushToICloud() }
+                            } label: {
+                                Label(store.isSyncingICloud ? "处理中…" : "同步到 iCloud", systemImage: "icloud.and.arrow.up")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(LightsOutTheme.accent)
+                            .controlSize(.small)
+                            .disabled(store.isSyncingICloud)
+
+                            Button {
+                                Task { await prepareICloudRestore() }
+                            } label: {
+                                Label("从 iCloud 恢复", systemImage: "icloud.and.arrow.down")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(store.isSyncingICloud)
+                        }
                     }
                 }
 
                 // 4. Search Sources (ultra-simple one-bar importer)
                 HStack(spacing: 10) {
-                    sectionTitle("搜索源")
+                    sectionTitle("搜索")
                     Spacer()
 
                     Button {
@@ -538,9 +545,9 @@ struct SettingsView: View {
 
                 // 5. Metadata (editable endpoint list + zero-key fallback)
                 HStack(spacing: 10) {
-                    sectionTitle("海报墙接口")
+                    sectionTitle("海报")
                     Spacer()
-                    addCircleButton(help: "添加海报墙接口") {
+                    addCircleButton(help: "添加海报接口") {
                         addingEndpointCategory = .metadata
                     }
                 }
@@ -548,7 +555,10 @@ struct SettingsView: View {
                     endpointListBody(
                         endpoints: store.settings.metadataEndpoints,
                         category: .metadata,
-                        emptyHint: "默认免配置自动补全海报；点右上角「+」可添加 TMDB 或自定义兼容接口",
+                        emptyRows: [
+                            ("免配置自动", "默认复用搜索源与公开信息补全海报，无需填 Key"),
+                            ("TMDB 接口", "点右上角「+」填入免费 Key，获取超清横版大图与榜单")
+                        ],
                         onToggle: { id, val in
                             if let i = store.settings.metadataEndpoints.firstIndex(where: { $0.id == id }) {
                                 store.settings.metadataEndpoints[i].isEnabled = val
@@ -568,7 +578,7 @@ struct SettingsView: View {
 
                 // 6. Danmaku (clean editable endpoint list — no forced hardcoded platform)
                 HStack(spacing: 10) {
-                    sectionTitle("弹幕接口")
+                    sectionTitle("弹幕")
                     Spacer()
                     addCircleButton(help: "添加弹幕接口") {
                         addingEndpointCategory = .danmaku
@@ -584,7 +594,10 @@ struct SettingsView: View {
                     endpointListBody(
                         endpoints: store.settings.danmaku.endpoints,
                         category: .danmaku,
-                        emptyHint: "可直接把本地 .xml / .json 弹幕拖进播放画面；点右上角「+」可添加兼容的在线弹幕接口",
+                        emptyRows: [
+                            ("本地弹幕", "直接把 .xml / .json 弹幕拖进播放画面即可显示"),
+                            ("在线弹幕", "点右上角「+」添加兼容的弹幕服务接口")
+                        ],
                         onToggle: { id, val in
                             if let i = store.settings.danmaku.endpoints.firstIndex(where: { $0.id == id }) {
                                 store.settings.danmaku.endpoints[i].isEnabled = val
@@ -600,17 +613,26 @@ struct SettingsView: View {
 
                 // 7. Subtitles (clean editable endpoint list)
                 HStack(spacing: 10) {
-                    sectionTitle("字幕接口")
+                    sectionTitle("字幕")
                     Spacer()
                     addCircleButton(help: "添加字幕接口") {
                         addingEndpointCategory = .subtitle
                     }
                 }
                 RoundedGroupedCard {
+                    settingRow(title: "默认开启字幕", subtitle: "播放时自动显示已加载的字幕") {
+                        Toggle("", isOn: $bindableStore.settings.subtitle.isEnabledByDefault)
+                            .labelsHidden()
+                            .tint(LightsOutTheme.accent)
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
                     endpointListBody(
                         endpoints: store.settings.subtitle.endpoints,
                         category: .subtitle,
-                        emptyHint: "可直接把本地 .srt / .ass / .vtt 字幕拖进播放画面；点右上角「+」可添加在线字幕接口",
+                        emptyRows: [
+                            ("本地字幕", "直接把 .srt / .ass / .vtt 字幕拖进播放画面即可加载"),
+                            ("在线字幕", "点右上角「+」添加 OpenSubtitles 或射手网接口")
+                        ],
                         onToggle: { id, val in
                             if let i = store.settings.subtitle.endpoints.firstIndex(where: { $0.id == id }) {
                                 store.settings.subtitle.endpoints[i].isEnabled = val
@@ -625,7 +647,7 @@ struct SettingsView: View {
                 }
 
                 // 8. Guide & About
-                sectionTitle("引导与关于")
+                sectionTitle("关于")
                 RoundedGroupedCard {
                     settingRow(
                         title: "关灯（LightsOut）v\(AppVersionInfo.currentVersion)",
@@ -726,13 +748,27 @@ struct SettingsView: View {
                 saveEndpoint(updated, category: box.category, key: key, appID: appID, appSecret: appSecret)
             }
         }
-        .alert("确认从 iCloud 恢复？", isPresented: $showICloudRestoreConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("确认恢复", role: .destructive) {
-                Task { await store.restoreFromICloud() }
+        .alert("确认从 iCloud 恢复？", isPresented: $showICloudRestoreConfirm, presenting: pendingBackupSummary) { summary in
+            if summary.hasSecrets {
+                Button("恢复全部（含密钥与凭证）") {
+                    Task { await store.restoreFromICloud(includeSecrets: true) }
+                }
+                Button("仅恢复配置（不含密钥）") {
+                    Task { await store.restoreFromICloud(includeSecrets: false) }
+                }
+            } else {
+                Button("确认恢复", role: .destructive) {
+                    Task { await store.restoreFromICloud(includeSecrets: false) }
+                }
             }
-        } message: {
-            Text("将使用 iCloud 云盘中的最新备份覆盖本机的追剧、收藏、观看进度与搜索源设置。")
+            Button("取消", role: .cancel) {}
+        } message: { summary in
+            let timeText = summary.updatedAt.formatted(date: .abbreviated, time: .shortened)
+            if summary.hasSecrets {
+                Text("备份时间：\(timeText)\n包含 \(summary.searchSourceCount) 个搜索源、\(summary.endpointCount) 个接口配置、\(summary.doubanEntryCount) 条豆瓣记录、\(summary.secretCount) 项凭证与密钥。\n恢复将覆盖本机对应数据。")
+            } else {
+                Text("备份时间：\(timeText)\n包含 \(summary.searchSourceCount) 个搜索源、\(summary.endpointCount) 个接口配置、\(summary.doubanEntryCount) 条豆瓣记录。\n注意：此备份未包含 API 密钥与登录凭证（备份时未开启「同步登录凭证与密钥」），恢复后需重新填写密钥或登录。")
+            }
         }
     }
 
@@ -746,7 +782,7 @@ struct SettingsView: View {
 
     private func settingRow<Control: View>(
         title: String,
-        subtitle: String,
+        subtitle: String? = nil,
         @ViewBuilder control: () -> Control
     ) -> some View {
         HStack(spacing: 16) {
@@ -754,10 +790,12 @@ struct SettingsView: View {
                 Text(title)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                Text(subtitle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                    .lineLimit(2)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                        .lineLimit(2)
+                }
             }
             Spacer(minLength: 12)
             control()
@@ -898,22 +936,22 @@ struct SettingsView: View {
     }
 
     private var sourceWaysGuide: some View {
+        numberedGuideCard(rows: [
+            ("本地 / 自建搜索服务", "兼容第三方网盘聚合接口（如本机 http://127.0.0.1:8888），最稳"),
+            ("第三方聚合 / CMS 接口", "支持兼容 JSON 接口或源地址，可同时导入多个并测速"),
+            ("夸克分享链接", "直接粘贴单部或整部剧的分享链接即可解析开看")
+        ])
+    }
+
+    private func numberedGuideCard(rows: [(title: String, detail: String)]) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            sourceWayRow(
-                number: "1",
-                title: "本地 / 自建搜索服务",
-                detail: "兼容第三方网盘聚合接口（如本机 http://127.0.0.1:8888），最稳"
-            )
-            sourceWayRow(
-                number: "2",
-                title: "第三方聚合 / CMS 接口",
-                detail: "支持兼容 JSON 接口或源地址，可同时导入多个并测速"
-            )
-            sourceWayRow(
-                number: "3",
-                title: "夸克分享链接",
-                detail: "直接粘贴单部或整部剧的分享链接即可解析开看"
-            )
+            ForEach(Array(rows.enumerated()), id: \.offset) { idx, row in
+                sourceWayRow(
+                    number: "\(idx + 1)",
+                    title: row.title,
+                    detail: row.detail
+                )
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -986,18 +1024,15 @@ struct SettingsView: View {
     private func endpointListBody(
         endpoints: [CustomEndpointConfig],
         category: EndpointCategory,
-        emptyHint: String,
+        emptyRows: [(title: String, detail: String)],
         onToggle: @escaping (UUID, Bool) -> Void,
         onEdit: @escaping (CustomEndpointConfig) -> Void,
         onDelete: @escaping (UUID) -> Void
     ) -> some View {
         if endpoints.isEmpty {
-            Text(emptyHint)
-                .font(.system(size: 12))
-                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                .frame(maxWidth: .infinity, alignment: .leading)
+            numberedGuideCard(rows: emptyRows)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 13)
+                .padding(.vertical, 12)
         } else {
             ForEach(Array(endpoints.enumerated()), id: \.element.id) { idx, ep in
                 if idx > 0 {
@@ -1014,10 +1049,20 @@ struct SettingsView: View {
                     .tint(LightsOutTheme.accent)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(ep.name)
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text(ep.name)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                                .lineLimit(1)
+                            if store.hasMissingSecret(for: ep) {
+                                Text("缺少密钥")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.orange.opacity(0.14), in: .capsule)
+                            }
+                        }
                         Text(ep.baseURL)
                             .font(.system(size: 11))
                             .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
@@ -1130,6 +1175,15 @@ struct SettingsView: View {
             return URL(fileURLWithPath: custom).lastPathComponent
         }
         return "iCloud 云盘/\(ICloudSyncService.defaultFolderName)"
+    }
+
+    private func prepareICloudRestore() async {
+        do {
+            pendingBackupSummary = try await store.peekICloudBackup()
+            showICloudRestoreConfirm = true
+        } catch {
+            store.showToast(error.localizedDescription, isError: true)
+        }
     }
 
     private func chooseSyncFolder() {

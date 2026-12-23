@@ -386,6 +386,102 @@ struct APIParserTests {
         #expect(pulled.remoteSecrets?["tmdb_api_key"] == "demo-key")
     }
 
+    @Test func `iCloud sync preserves remote secrets and merges API endpoints`() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lightsout-icloud-preserve-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let remoteMetaID = UUID()
+        let remoteSubID = UUID()
+        var remoteState = PersistedState()
+        remoteState.settings.metadataMode = .tmdb
+        remoteState.settings.metadataEndpoints = [
+            CustomEndpointConfig(id: remoteMetaID, name: "TMDB", baseURL: "https://api.themoviedb.org/3/", kind: "tmdb", isEnabled: true)
+        ]
+        remoteState.settings.subtitle.mode = .manual
+        remoteState.settings.subtitle.endpoints = [
+            CustomEndpointConfig(id: remoteSubID, name: "射手网", baseURL: "https://api.assrt.net/v1", kind: "assrt", isEnabled: true)
+        ]
+        remoteState.settings.searchSources = [
+            SearchSourceConfig(name: "主源", baseURL: "https://search.example.com/", type: .panSou, authToken: "tok-123")
+        ]
+
+        var pushConfig = ICloudSyncConfig()
+        pushConfig.customFolderPath = tmpDir.path
+        pushConfig.includeSecrets = true
+
+        let service = ICloudSyncService()
+        _ = try service.push(
+            localState: remoteState,
+            localSecrets: [
+                "ep_\(remoteMetaID.uuidString)_key": "tmdb-secret",
+                "ep_\(remoteSubID.uuidString)_key": "assrt-secret"
+            ],
+            config: pushConfig
+        )
+
+        // Fresh install device: includeSecrets == false, empty endpoints, same search source without trailing slash / token
+        let localMetaID = UUID()
+        var localState = PersistedState()
+        localState.settings.metadataEndpoints = [
+            CustomEndpointConfig(id: localMetaID, name: "TMDB", baseURL: "https://api.themoviedb.org/3", kind: "tmdb", isEnabled: true)
+        ]
+        localState.settings.searchSources = [
+            SearchSourceConfig(name: "主源", baseURL: "https://search.example.com", type: .panSou, authToken: "")
+        ]
+
+        var freshConfig = ICloudSyncConfig()
+        freshConfig.customFolderPath = tmpDir.path
+        freshConfig.includeSecrets = false
+
+        let synced = try service.sync(localState: localState, localSecrets: [:], config: freshConfig)
+        #expect(synced.mergedState.settings.metadataEndpoints.count == 1)
+        #expect(synced.mergedState.settings.subtitle.endpoints.count == 1)
+        #expect(synced.mergedState.settings.subtitle.mode == .manual)
+        #expect(synced.mergedState.settings.searchSources.count == 1)
+        #expect(synced.mergedState.settings.searchSources[0].authToken == "tok-123")
+        #expect(synced.mergedSecrets == nil) // Not imported when includeSecrets == false
+
+        // Remote secrets MUST still exist in cloud backup!
+        let summary = try service.peek(config: freshConfig)
+        #expect(summary.hasSecrets)
+        #expect(summary.secretCount >= 2)
+        #expect(summary.endpointCount == 2)
+        #expect(summary.searchSourceCount == 1)
+
+        // Now enable includeSecrets on the fresh device and verify UUID key remap works!
+        freshConfig.includeSecrets = true
+        let syncedWithSecrets = try service.sync(localState: localState, localSecrets: [:], config: freshConfig)
+        #expect(syncedWithSecrets.mergedSecrets?["ep_\(localMetaID.uuidString)_key"] == "tmdb-secret")
+        #expect(syncedWithSecrets.mergedSecrets?["ep_\(remoteSubID.uuidString)_key"] == "assrt-secret")
+
+        // Push with includeSecrets == false MUST NOT wipe existing remote secrets
+        freshConfig.includeSecrets = false
+        _ = try service.push(localState: localState, localSecrets: [:], config: freshConfig)
+        let afterPushSummary = try service.peek(config: freshConfig)
+        #expect(afterPushSummary.hasSecrets)
+    }
+
+    @Test func `iCloud sync refuses to overwrite corrupt remote backup`() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lightsout-icloud-corrupt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let fileURL = tmpDir.appendingPathComponent(ICloudSyncService.stateFileName)
+        let garbage = Data("not valid json {{{".utf8)
+        try garbage.write(to: fileURL)
+
+        var config = ICloudSyncConfig()
+        config.customFolderPath = tmpDir.path
+        let service = ICloudSyncService()
+        #expect(throws: ICloudSyncError.self) {
+            _ = try service.sync(localState: PersistedState(), localSecrets: [:], config: config)
+        }
+        // Corrupt file must stay untouched rather than silently wiped
+        #expect((try Data(contentsOf: fileURL)) == garbage)
+    }
+
     @Test func `parses github release json and compares semver cleanly`() {
         #expect(UpdateChecker.isVersion("v1.5.0", newerThan: "1.4.0"))
         #expect(UpdateChecker.isVersion("1.4.1", newerThan: "1.4.0"))
@@ -406,5 +502,10 @@ struct APIParserTests {
         let release = UpdateChecker.parseReleaseJSON(data: Data(json.utf8))
         #expect(release?.version == "1.5.0")
         #expect(release?.dmgDownloadURL == "https://github.com/limoest/LightsOut/releases/download/v1.5.0/app.dmg")
+
+        #expect(UpdateChecker.parseTag(fromRedirectLocation: "https://github.com/limoest/LightsOut/releases/tag/v1.4.0") == "v1.4.0")
+        #expect(UpdateChecker.parseTag(fromRedirectLocation: "https://github.com/limoest/LightsOut/releases") == nil)
+        let html = #"<a href="/limoest/LightsOut/releases/download/v1.5.0/LightsOut-v1.5.0-arm64.dmg">dmg</a>"#
+        #expect(UpdateChecker.parseDMGURL(fromExpandedAssetsHTML: html) == "https://github.com/limoest/LightsOut/releases/download/v1.5.0/LightsOut-v1.5.0-arm64.dmg")
     }
 }

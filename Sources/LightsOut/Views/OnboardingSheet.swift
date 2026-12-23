@@ -16,7 +16,7 @@ struct OnboardingSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header badge + skip button
+            // Header badge + skip button (pinned)
             HStack {
                 HStack(spacing: 6) {
                     Image(systemName: isUpdateMode ? "sparkles" : "lightswitch.off")
@@ -40,31 +40,37 @@ struct OnboardingSheet: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 26)
-            .padding(.top, 22)
+            .padding(.top, 20)
+            .padding(.bottom, 10)
+            .fixedSize(horizontal: false, vertical: true)
 
-            // Main step stage
-            Group {
-                switch step {
-                case 0:
-                    welcomeStep
-                case 1:
-                    netdiskAndDoubanStep
-                case 2:
-                    searchSourceStep
-                case 3:
-                    posterDanmakuSubtitleStep
-                default:
-                    readyAndChangelogStep
+            // Main step stage (scrollable fallback so footer can never clip or overlap)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack {
+                    switch step {
+                    case 0:
+                        welcomeStep
+                    case 1:
+                        netdiskAndDoubanStep
+                    case 2:
+                        searchSourceStep
+                    case 3:
+                        posterDanmakuSubtitleStep
+                    default:
+                        readyAndChangelogStep
+                    }
                 }
+                .frame(maxWidth: .infinity, minHeight: 380, alignment: step == 0 ? .center : .topLeading)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 10)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.horizontal, 30)
-            .padding(.vertical, 14)
+            .clipped()
 
-            Divider().opacity(0.4)
+            Divider().opacity(0.45)
 
-            // Bottom progress dots + navigation
-            HStack {
+            // Bottom progress dots + navigation (pinned with generous bottom breathing room)
+            HStack(spacing: 12) {
                 HStack(spacing: 7) {
                     ForEach(0..<totalSteps, id: \.self) { idx in
                         Button {
@@ -83,12 +89,20 @@ struct OnboardingSheet: View {
                 Spacer()
 
                 if step > 0 {
-                    Button("上一步") {
+                    Button {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                             step -= 1
                         }
+                    } label: {
+                        Text("上一步")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                            .padding(.horizontal, 18)
+                            .frame(height: 34)
+                            .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
+                            .overlay(Capsule().strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.8))
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                 }
 
                 Button {
@@ -104,15 +118,17 @@ struct OnboardingSheet: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 22)
-                        .padding(.vertical, 8)
+                        .frame(height: 34)
                         .background(LightsOutTheme.accentGradient(), in: .capsule)
                 }
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 26)
             .padding(.vertical, 16)
+            .background(LightsOutTheme.canvas(for: scheme))
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(width: 680, height: 520)
+        .frame(width: 680, height: 568)
         .background(LightsOutTheme.canvas(for: scheme))
         .environment(\.colorScheme, scheme)
         .preferredColorScheme(scheme)
@@ -122,19 +138,19 @@ struct OnboardingSheet: View {
 
     private var welcomeStep: some View {
         @Bindable var bindableStore = store
-        return VStack(spacing: 18) {
+        return VStack(spacing: 16) {
             ZStack {
                 Circle()
-                    .fill(LightsOutTheme.accent.opacity(0.18))
-                    .frame(width: 82, height: 82)
+                    .fill(LightsOutTheme.accent.opacity(0.16))
+                    .frame(width: 78, height: 78)
                 Image(systemName: "play.tv.fill")
-                    .font(.system(size: 34, weight: .semibold))
+                    .font(.system(size: 32, weight: .semibold))
                     .foregroundStyle(LightsOutTheme.accentGradient())
             }
 
             VStack(spacing: 6) {
                 Text(isUpdateMode ? "关灯已更新到 v\(AppVersionInfo.currentVersion)" : "关上灯，打开你的私人放映厅")
-                    .font(.system(size: 26, weight: .bold))
+                    .font(.system(size: 25, weight: .bold))
                     .tracking(-0.5)
                     .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
                 Text("100% 免费无广告 · 所有凭证仅存本机私密配置 · 花 1 分钟看看各项入口在哪儿")
@@ -152,6 +168,7 @@ struct OnboardingSheet: View {
                         Text(mode.title).tag(mode)
                     }
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 280)
             }
@@ -183,7 +200,7 @@ struct OnboardingSheet: View {
     // MARK: - Step 1: Quark Drive & Douban
 
     private var netdiskAndDoubanStep: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             stepHeader(
                 title: "登录你的网盘 & 同步豆瓣想看",
                 subtitle: "所有账号均通过官方网页在本地窗口登录，Cookie 仅存入本机私密配置（仅当前用户可读）。"
@@ -193,7 +210,7 @@ struct OnboardingSheet: View {
                 icon: "cloud.fill",
                 tint: CloudDriveProvider.quark.accentColor,
                 title: "夸克网盘（支持 88VIP 原画）",
-                path: "入口：底部「我的」→ 网盘账号 → 登录网盘",
+                path: "入口：底部「我的」→ 网盘账号 → 登录",
                 detail: "登录后即可在「我的网盘」浏览、搜索并直接播放；解析分享链接时会自动转存到临时目录，关闭后自动清理不占空间。"
             ) {
                 Button(store.hasQuarkCookie ? "已登录" : "立即登录") {
@@ -209,8 +226,8 @@ struct OnboardingSheet: View {
                 icon: "film.stack.fill",
                 tint: Color(red: 0.20, green: 0.72, blue: 0.44),
                 title: "豆瓣影视同步（想看 / 在看 / 看过）",
-                path: "入口：底部「追剧」→ 豆瓣，或「我的」→ 豆瓣影视同步",
-                detail: "公开记录只需填豆瓣 ID / 主页链接，免登录直接拉取；私密记录点「登录豆瓣」即可本机只读同步全部「想看 / 在看 / 看过」，点击海报一键搜网盘资源。"
+                path: "入口：底部「追剧」→ 豆瓣，或「我的」→ 豆瓣",
+                detail: "公开记录只需填豆瓣 ID / 主页链接，免登录直接拉取；私密记录点「登录」即可本机只读同步全部「想看 / 在看 / 看过」，点击海报一键搜网盘资源。"
             ) {
                 Button(store.hasDoubanCookie ? "已登录" : "去配置") {
                     onFinish()
@@ -227,7 +244,7 @@ struct OnboardingSheet: View {
     // MARK: - Step 2: Search Sources & Share Link
 
     private var searchSourceStep: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             stepHeader(
                 title: "在哪里添加搜索源？",
                 subtitle: "「关灯」本身不内置任何影视站点，你可以随时按需要自由添加或关闭接口。"
@@ -237,7 +254,7 @@ struct OnboardingSheet: View {
                 icon: "magnifyingglass.circle.fill",
                 tint: LightsOutTheme.accent,
                 title: "配置聚合搜索源",
-                path: "入口：底部「我的」→ 搜索源 → 导入",
+                path: "入口：底部「我的」→ 搜索 → 导入",
                 detail: "兼容第三方网盘聚合接口（自动筛选夸克链接）与通用 CMS JSON 接口；添加后可测速检查延迟和可用性。"
             ) {
                 Button("去添加源") {
@@ -275,16 +292,16 @@ struct OnboardingSheet: View {
     private var posterDanmakuSubtitleStep: some View {
         VStack(alignment: .leading, spacing: 12) {
             stepHeader(
-                title: "海报墙 · 弹幕 · 字幕都在这里配",
-                subtitle: "每项都支持「免 Key 先用」，需要更高精度或更多源时，设置页旁边都带有一键申请链接。"
+                title: "海报 · 弹幕 · 字幕都在这里配",
+                subtitle: "每项都支持免配置先用；需要更多在线源时，点「我的」对应分组右上角「+」即可添加。"
             )
 
             guideCard(
                 icon: "photo.artframe",
                 tint: Color(red: 0.88, green: 0.45, blue: 0.90),
-                title: "海报墙刮削（双模式）",
-                path: "「我的」→ 海报墙刮削",
-                detail: "默认「免配置自动」无需注册；切到「TMDB 接口」填免费 Key 后可获取 4K 横版背景大图与每周热门榜单。",
+                title: "海报（免配置 / TMDB）",
+                path: "「我的」→ 海报",
+                detail: "默认免配置自动补全海报；添加 TMDB 或自定义兼容接口并填入免费 Key 后可获取 4K 横版背景大图与每周热门榜单。",
                 externalURL: URL(string: "https://www.themoviedb.org/settings/api"),
                 externalLabel: "申请 Key"
             )
@@ -292,19 +309,17 @@ struct OnboardingSheet: View {
             guideCard(
                 icon: "captions.bubble.fill",
                 tint: Color(red: 0.24, green: 0.72, blue: 0.95),
-                title: "弹幕（免配置自动 / 手动配置）",
+                title: "弹幕（本地拖入 / 自定义接口）",
                 path: "「我的」→ 弹幕",
-                detail: "默认免配置即可用，也可在播放页直接导入本地 XML 弹幕；切到「手动配置」可填入自建服务或官方凭证。",
-                externalURL: URL(string: "https://doc.dandanplay.com/open/"),
-                externalLabel: "开放平台"
+                detail: "播放页直接拖入本地 .xml / .json 弹幕即可使用；也可以按需添加兼容的在线弹幕服务地址。"
             )
 
             guideCard(
                 icon: "text.bubble.fill",
                 tint: LightsOutTheme.accent,
-                title: "字幕（免配置自动 / 手动配置）",
+                title: "字幕（本地拖入 / 在线字幕）",
                 path: "「我的」→ 字幕",
-                detail: "默认直接选本地 .srt / .ass / .vtt 字幕；切到「手动配置」填 Key 后可一键联网搜字幕。",
+                detail: "默认直接拖入本地 .srt / .ass / .vtt 字幕；添加 OpenSubtitles 或射手网接口后可联网搜字幕。",
                 externalURL: URL(string: "https://www.opensubtitles.com/en/consumers"),
                 externalLabel: "申请 Key"
             )
@@ -314,13 +329,13 @@ struct OnboardingSheet: View {
     // MARK: - Step 4: Shortcuts & Release Notes
 
     private var readyAndChangelogStep: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
             stepHeader(
                 title: "常用快捷键 & 版本记录",
-                subtitle: "以后每次版本更新都会自动弹出这份说明，也可以随时在「我的」最底部重新打开。"
+                subtitle: "以后每次版本更新都会自动弹出这份说明，也可以随时在「我的」→「关于」重新打开。"
             )
 
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 8) {
                 shortcutChip(keys: "⌘K", desc: "弹出聚焦搜索 / 粘贴链接")
                 shortcutChip(keys: "⌘1–4", desc: "切换首页 / 网盘 / 追剧 / 我的")
                 shortcutChip(keys: "Space", desc: "播放 / 暂停")
@@ -329,29 +344,30 @@ struct OnboardingSheet: View {
                 shortcutChip(keys: "D / F", desc: "开关弹幕 / 切换全屏")
             }
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 7) {
                 Text("v\(AppVersionInfo.currentVersion) 更新内容")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(LightsOutTheme.accent)
                 ForEach(AppVersionInfo.releaseNotes, id: \.self) { note in
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 12))
+                            .font(.system(size: 11.5))
                             .foregroundStyle(LightsOutTheme.accent)
                             .padding(.top, 2)
                         Text(note)
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 12))
                             .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+            .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
 
             Text("提示：如果遇到编码特殊的视频，播放页右上角点「用第三方打开」即可交给本机其他播放器处理。")
-                .font(.system(size: 12))
+                .font(.system(size: 11.5))
                 .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
         }
     }
@@ -359,16 +375,16 @@ struct OnboardingSheet: View {
     // MARK: - Helpers
 
     private func stepHeader(title: String, subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(.system(size: 22, weight: .bold))
+                .font(.system(size: 21, weight: .bold))
                 .tracking(-0.4)
                 .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
             Text(subtitle)
                 .font(.system(size: 12.5))
                 .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
         }
-        .padding(.top, 4)
+        .padding(.top, 2)
     }
 
     private func guideCard<Action: View>(
@@ -381,15 +397,15 @@ struct OnboardingSheet: View {
     ) -> some View {
         HStack(alignment: .top, spacing: 14) {
             Image(systemName: icon)
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(tint)
-                .frame(width: 42, height: 42)
-                .background(tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .frame(width: 40, height: 40)
+                .background(tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
+                HStack(spacing: 8) {
                     Text(title)
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 13.5, weight: .bold))
                         .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
                     Spacer()
                     action()
@@ -399,13 +415,14 @@ struct OnboardingSheet: View {
                     .foregroundStyle(tint)
                 Text(detail)
                     .font(.system(size: 12))
-                    .lineSpacing(2.5)
+                    .lineSpacing(2)
                     .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(14)
-        .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+        .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
     }
 
     private func guideCard(
@@ -414,8 +431,8 @@ struct OnboardingSheet: View {
         title: String,
         path: String,
         detail: String,
-        externalURL: URL?,
-        externalLabel: String
+        externalURL: URL? = nil,
+        externalLabel: String = ""
     ) -> some View {
         guideCard(icon: icon, tint: tint, title: title, path: path, detail: detail) {
             if let externalURL {
@@ -432,20 +449,22 @@ struct OnboardingSheet: View {
     }
 
     private func shortcutChip(keys: String, desc: String) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 9) {
             Text(keys)
-                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
             Text(desc)
                 .font(.system(size: 12))
                 .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                .lineLimit(1)
             Spacer(minLength: 0)
         }
-        .padding(10)
-        .background(LightsOutTheme.subtleCard(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(LightsOutTheme.subtleCard(for: scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 }
