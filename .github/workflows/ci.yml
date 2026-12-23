@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-build:
+    # 需要 macOS 26 / Swift 6.2 工具链；若 GitHub 尚未提供 macos-26 runner，
+    # 这里需要改成当时可用的最新 macOS runner 镜像。
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run tests
+        run: |
+          # 本地开发用 Command Line Tools 的 MacOSX26.sdk；
+          # runner 上若没有该路径则回退到默认 SDK，避免路径写死导致 CI 直接失败。
+          if [ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk ]; then
+            export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk
+          else
+            echo "MacOSX26.sdk not found under Command Line Tools, using default SDK"
+          fi
+          swift test
+
+      - name: Build release
+        run: |
+          if [ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk ]; then
+            export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk
+          else
+            echo "MacOSX26.sdk not found under Command Line Tools, using default SDK"
+          fi
+          swift build -c release
