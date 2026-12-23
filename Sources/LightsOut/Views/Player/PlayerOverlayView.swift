@@ -23,6 +23,16 @@ struct PlayerOverlayView: View {
     @State private var volume: Float = 1.0
     @State private var isMuted: Bool = false
     @State private var playbackError: String?
+    @State private var failedResolutionIDs: Set<String> = []
+    @State private var downloadSpeedBytesPerSec: Double = 0
+    @State private var lastTransferredBytes: Int64 = 0
+    @State private var lastSpeedSampleAt: Date = .now
+    @State private var videoResolutionText: String?
+    @State private var videoFPSText: String?
+    @State private var videoBitrateText: String?
+    @State private var bufferEmptyObs: NSKeyValueObservation?
+    @State private var bufferKeepUpObs: NSKeyValueObservation?
+    @State private var activeDanmakuSource: (name: String, serverURL: String, appID: String, appSecret: String)?
     @FocusState private var isPlayerFocused: Bool
 
     @State private var controlsVisible: Bool = true
@@ -99,14 +109,18 @@ struct PlayerOverlayView: View {
 
             // Buffering spinner
             if isBuffering && playbackError == nil {
-                VStack(spacing: 12) {
+                VStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.large)
                         .tint(.white)
-                    Text("正在缓冲高画质视频…")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.8))
+                    Text(formattedSpeed.map { "正在缓冲 · \($0)" } ?? "正在缓冲高画质视频…")
+                        .font(.system(size: 13, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.92))
                 }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
 
             // Playback error card
@@ -226,6 +240,13 @@ struct PlayerOverlayView: View {
         .onDisappear {
             teardown()
         }
+        .task(id: isBuffering) {
+            guard isBuffering else { return }
+            while !Task.isCancelled && isBuffering {
+                samplePlaybackStats(for: player.currentItem)
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
     }
 
     // MARK: - Top Control Bar
@@ -243,16 +264,36 @@ struct PlayerOverlayView: View {
             }
             .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(session.item.title)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                if let epTitle = session.episode?.title {
-                    Text(epTitle)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.68))
-                        .lineLimit(1)
+                HStack(spacing: 7) {
+                    if let epTitle = session.episode?.title {
+                        Text(epTitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.white.opacity(0.70))
+                            .lineLimit(1)
+                    }
+                    if let statsSummary = playbackStatsSummary {
+                        Text("·")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.35))
+                        Text(statsSummary)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.78))
+                            .lineLimit(1)
+                    }
+                    if isLikelyDolbyVision {
+                        Text("DV")
+                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(LightsOutTheme.accentBright)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(LightsOutTheme.accent.opacity(0.22), in: .capsule)
+                            .help("检测到杜比视界源：若画面偏绿发紫（Profile 5 色彩空间），请切换其他 SDR/HDR10 线路，或点右上角「用第三方打开」")
+                    }
                 }
             }
 
@@ -702,11 +743,102 @@ struct PlayerOverlayView: View {
         .frame(width: 560)
     }
 
+    // MARK: - Playback Stats Helpers
+
+    private var formattedSpeed: String? {
+        guard downloadSpeedBytesPerSec >= 1024 else { return nil }
+        let mb = downloadSpeedBytesPerSec / (1024 * 1024)
+        if mb >= 1.0 {
+            return String(format: "%.1f MB/s", mb)
+        }
+        return String(format: "%.0f KB/s", downloadSpeedBytesPerSec / 1024)
+    }
+
+    private var playbackStatsSummary: String? {
+        var parts: [String] = []
+        if let videoResolutionText { parts.append(videoResolutionText) }
+        if let videoFPSText { parts.append(videoFPSText) }
+        if let videoBitrateText { parts.append(videoBitrateText) }
+        if let speed = formattedSpeed { parts.append(speed) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private var isLikelyDolbyVision: Bool {
+        let combined = "\(session.item.title) \(session.episode?.title ?? "") \(session.sourceLine?.title ?? "")".lowercased()
+        return combined.contains("杜比视界")
+            || combined.contains("dovi")
+            || combined.contains("dolby vision")
+            || combined.range(of: #"\bdv\b"#, options: .regularExpression) != nil
+    }
+
+    private func samplePlaybackStats(for item: AVPlayerItem?) {
+        guard let item else { return }
+
+        // Resolution
+        let size = item.presentationSize
+        if size.width > 0 && size.height > 0 {
+            videoResolutionText = "\(Int(size.width.rounded()))×\(Int(size.height.rounded()))"
+        }
+
+        // FPS (load lazily once when missing)
+        if videoFPSText == nil {
+            let asset = item.asset
+            Task {
+                if let tracks = try? await asset.loadTracks(withMediaType: .video),
+                   let videoTrack = tracks.first,
+                   let fps = try? await videoTrack.load(.nominalFrameRate),
+                   fps > 0 {
+                    let formatted: String
+                    if abs(fps - fps.rounded()) < 0.05 {
+                        formatted = "\(Int(fps.rounded()))fps"
+                    } else {
+                        formatted = String(format: "%.2ffps", fps)
+                    }
+                    await MainActor.run {
+                        self.videoFPSText = formatted
+                    }
+                }
+            }
+        }
+
+        // Network download speed & bitrate from accessLog
+        if let event = item.accessLog()?.events.last {
+            let now = Date()
+            let elapsed = now.timeIntervalSince(lastSpeedSampleAt)
+            let bytes = event.numberOfBytesTransferred
+            if bytes > lastTransferredBytes && lastTransferredBytes > 0 && elapsed >= 0.3 {
+                downloadSpeedBytesPerSec = Double(bytes - lastTransferredBytes) / elapsed
+                lastTransferredBytes = bytes
+                lastSpeedSampleAt = now
+            } else if lastTransferredBytes == 0 && bytes > 0 {
+                lastTransferredBytes = bytes
+                lastSpeedSampleAt = now
+                if event.observedBitrate > 0 {
+                    downloadSpeedBytesPerSec = event.observedBitrate / 8.0
+                }
+            } else if event.observedBitrate > 0 {
+                downloadSpeedBytesPerSec = event.observedBitrate / 8.0
+            }
+
+            let bps = event.indicatedBitrate > 0 ? event.indicatedBitrate : event.observedBitrate
+            if bps > 0 {
+                videoBitrateText = String(format: "%.1f Mbps", bps / 1_000_000.0)
+            }
+        }
+    }
+
     // MARK: - Playback Actions
 
     private func loadCurrentResolution(startAt: Double) {
         playbackError = nil
         isBuffering = true
+        downloadSpeedBytesPerSec = 0
+        lastTransferredBytes = 0
+        lastSpeedSampleAt = .now
+        videoResolutionText = nil
+        videoFPSText = nil
+        videoBitrateText = nil
+
         guard let res = session.currentResolution,
               let url = URL(string: res.url) else {
             playbackError = "当前线路没有返回有效的播放地址。"
@@ -722,6 +854,9 @@ struct PlayerOverlayView: View {
         let item = AVPlayerItem(asset: asset)
 
         statusObservation?.invalidate()
+        bufferEmptyObs?.invalidate()
+        bufferKeepUpObs?.invalidate()
+
         statusObservation = item.observe(\.status, options: [.new]) { observed, _ in
             Task { @MainActor in
                 switch observed.status {
@@ -729,6 +864,7 @@ struct PlayerOverlayView: View {
                     isBuffering = false
                     let dur = observed.duration.seconds
                     if dur.isFinite && dur > 0 { duration = dur }
+                    samplePlaybackStats(for: observed)
                     if startAt > 2 {
                         await player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
                     }
@@ -736,10 +872,33 @@ struct PlayerOverlayView: View {
                     player.rate = playbackRate
                     isPlaying = true
                 case .failed:
-                    isBuffering = false
-                    playbackError = observed.error?.localizedDescription ?? "当前编码或格式无法直接内嵌播放，建议点击「用第三方打开」。"
+                    failedResolutionIDs.insert(res.id)
+                    if let fallback = session.resolutions.first(where: { !failedResolutionIDs.contains($0.id) }) {
+                        let prevLabel = res.label
+                        session.selectedResolutionID = fallback.id
+                        store.showToast("「\(prevLabel)」无法直接解码，已自动切换至「\(fallback.label)」")
+                        loadCurrentResolution(startAt: max(startAt, currentTime))
+                    } else {
+                        isBuffering = false
+                        playbackError = observed.error?.localizedDescription ?? "当前编码或格式无法直接内嵌播放，建议点击「用第三方打开」。"
+                    }
                 default:
                     break
+                }
+            }
+        }
+
+        bufferEmptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { observed, _ in
+            Task { @MainActor in
+                if observed.isPlaybackBufferEmpty && observed.status == .readyToPlay {
+                    isBuffering = true
+                }
+            }
+        }
+        bufferKeepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { observed, _ in
+            Task { @MainActor in
+                if observed.isPlaybackLikelyToKeepUp {
+                    isBuffering = false
                 }
             }
         }
@@ -749,10 +908,11 @@ struct PlayerOverlayView: View {
 
     private func setupTimeObserver() {
         timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.2, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.4, preferredTimescale: 600),
             queue: .main
         ) { time in
             Task { @MainActor in
+                samplePlaybackStats(for: player.currentItem)
                 guard !isSeeking else { return }
                 let secs = time.seconds
                 guard secs.isFinite else { return }
@@ -871,6 +1031,7 @@ struct PlayerOverlayView: View {
             session.episode = nextEpisode
             session.resolutions = newResolutions
             session.selectedResolutionID = newResolutions.first?.id ?? "original"
+            failedResolutionIDs.removeAll()
             session.resumeSeconds = resume
             session.savedFileIDsToClean = newTempIDs
             currentTime = 0
@@ -1009,6 +1170,10 @@ struct PlayerOverlayView: View {
         hideTask?.cancel()
         statusObservation?.invalidate()
         statusObservation = nil
+        bufferEmptyObs?.invalidate()
+        bufferEmptyObs = nil
+        bufferKeepUpObs?.invalidate()
+        bufferKeepUpObs = nil
         if let observer = timeObserver {
             player.removeTimeObserver(observer)
             timeObserver = nil
@@ -1021,30 +1186,48 @@ struct PlayerOverlayView: View {
     private func searchDanmaku() async {
         let kw = danmakuQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !kw.isEmpty else { return }
-        guard let cred = store.activeDanmakuCredential() else {
-            danmakuStatusText = "尚未添加在线弹幕接口，可直接把本地 .xml / .json 弹幕拖进播放画面，或去「我的 → 弹幕接口」添加。"
+        let creds = store.activeDanmakuCredentials()
+        guard !creds.isEmpty else {
+            danmakuStatusText = "尚未添加在线弹幕接口，可直接把本地 .xml / .json 弹幕拖进播放画面，或去「我的 → 弹幕」添加。"
             return
         }
         isSearchingDanmaku = true
         danmakuStatusText = nil
+        danmakuSearchResults = []
+        activeDanmakuSource = nil
         defer { isSearchingDanmaku = false }
-        do {
-            danmakuSearchResults = try await danmakuService.searchAnime(
-                keyword: kw,
-                serverURL: cred.serverURL,
-                appID: cred.appID,
-                appSecret: cred.appSecret
-            )
-            if danmakuSearchResults.isEmpty {
-                danmakuStatusText = "未找到匹配弹幕，可检查接口地址或改用本地 XML 导入。"
+
+        var errors: [String] = []
+        for cred in creds {
+            do {
+                let results = try await danmakuService.searchAnime(
+                    keyword: kw,
+                    serverURL: cred.serverURL,
+                    appID: cred.appID,
+                    appSecret: cred.appSecret
+                )
+                if !results.isEmpty {
+                    danmakuSearchResults = results
+                    activeDanmakuSource = cred
+                    if !errors.isEmpty {
+                        danmakuStatusText = "已从「\(cred.name)」找到 \(results.count) 个结果"
+                    }
+                    return
+                }
+            } catch {
+                errors.append("\(cred.name)：\(error.localizedDescription)")
             }
-        } catch {
-            danmakuStatusText = "搜索失败：\(error.localizedDescription)"
+        }
+
+        if errors.isEmpty {
+            danmakuStatusText = "所有弹幕接口均未找到匹配结果，可尝试简化片名或改用本地 XML 导入。"
+        } else {
+            danmakuStatusText = errors.joined(separator: "\n")
         }
     }
 
     private func expandAnimeEpisodes(_ anime: DanmakuSearchAnime) async {
-        guard let cred = store.activeDanmakuCredential() else { return }
+        guard let cred = activeDanmakuSource ?? store.activeDanmakuCredentials().first else { return }
         do {
             let eps = try await danmakuService.fetchEpisodes(
                 animeID: anime.id,
@@ -1061,7 +1244,7 @@ struct PlayerOverlayView: View {
     }
 
     private func loadDanmaku(episodeID: Int, title: String) async {
-        guard let cred = store.activeDanmakuCredential() else { return }
+        guard let cred = activeDanmakuSource ?? store.activeDanmakuCredentials().first else { return }
         do {
             let loaded = try await danmakuService.fetchComments(
                 episodeID: episodeID,
@@ -1102,7 +1285,7 @@ struct PlayerOverlayView: View {
         guard !kw.isEmpty else { return }
         let subCred = store.activeSubtitleCredentials()
         if subCred.openSubtitlesKey.isEmpty && subCred.assrtKey.isEmpty {
-            subtitleStatusText = "尚未添加在线字幕接口，可直接把本地字幕拖进播放画面，或去「我的 → 字幕接口」添加。"
+            subtitleStatusText = "尚未添加在线字幕接口，可直接把本地字幕拖进播放画面，或去「我的 → 字幕」添加。"
             return
         }
         isSearchingSubtitles = true

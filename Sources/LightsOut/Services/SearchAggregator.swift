@@ -1,5 +1,48 @@
 import Foundation
 
+private actor PanSouAuthCache {
+    static let shared = PanSouAuthCache()
+
+    struct CachedToken: Sendable {
+        let token: String
+        let expiresAt: Date
+    }
+
+    private var entries: [String: CachedToken] = [:]
+
+    func token(for key: String) -> String? {
+        guard let entry = entries[key] else { return nil }
+        // Refresh 60 seconds before expiry
+        guard entry.expiresAt.timeIntervalSinceNow > 60 else {
+            entries.removeValue(forKey: key)
+            return nil
+        }
+        return entry.token
+    }
+
+    func set(_ token: String, expiresAt: Date, for key: String) {
+        entries[key] = CachedToken(token: token, expiresAt: expiresAt)
+    }
+
+    func clear(for key: String) {
+        entries.removeValue(forKey: key)
+    }
+}
+
+private enum SearchSourceError: LocalizedError {
+    case authRequired
+    case authFailed(String)
+    case httpError(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .authRequired: "该搜索源已开启认证，请在编辑里填入「账号:密码」或 Token"
+        case let .authFailed(msg): "搜索源认证失败：\(msg)"
+        case let .httpError(code): "搜索源返回错误（HTTP \(code)）"
+        }
+    }
+}
+
 nonisolated struct SearchAggregator {
     private let session: URLSession
 
@@ -81,21 +124,32 @@ nonisolated struct SearchAggregator {
                 let healthURL = base.hasSuffix("/api/search")
                     ? base.replacingOccurrences(of: "/api/search", with: "/api/health")
                     : "\(base)/api/health"
+                var authEnabled = false
+                var healthOK = false
                 if let url = URL(string: healthURL) {
                     var req = URLRequest(url: url)
                     req.timeoutInterval = 8
-                    if !source.authToken.isEmpty {
-                        req.setValue("Bearer \(source.authToken)", forHTTPHeaderField: "Authorization")
-                    }
-                    let (_, resp) = try await session.data(for: req)
-                    let ms = Int(Date().timeIntervalSince(start) * 1000)
+                    let (data, resp) = try await session.data(for: req)
                     if let http = resp as? HTTPURLResponse, (200..<400).contains(http.statusCode) {
-                        return (true, ms, "连接正常")
+                        healthOK = true
+                        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let enabled = json["auth_enabled"] as? Bool {
+                            authEnabled = enabled
+                        }
                     }
+                }
+                if healthOK && !authEnabled {
+                    let ms = Int(Date().timeIntervalSince(start) * 1000)
+                    return (true, ms, "连接正常")
+                }
+                // If auth is enabled on PanSou, verify login + search actually work so test never fakes green.
+                if authEnabled && source.authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let ms = Int(Date().timeIntervalSince(start) * 1000)
+                    return (false, ms, "已开启认证，请在编辑里填入「账号:密码」")
                 }
                 let items = try await searchPanSou(keyword: "测试", source: source, onlyQuark: false)
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
-                return (true, ms, "响应正常（\(items.count) 条）")
+                return (true, ms, "连接正常（\(items.count) 条）")
 
             case .cmsJSON:
                 let items = try await searchCMS(keyword: "电影", source: source, onlyQuark: false)
@@ -110,7 +164,79 @@ nonisolated struct SearchAggregator {
 
     // MARK: - PanSou API Parser
 
-    private func searchPanSou(keyword: String, source: SearchSourceConfig, onlyQuark: Bool) async throws -> [NetdiskResult] {
+    static func parseCredentialPair(_ raw: String) -> (username: String, password: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let sep = trimmed.firstIndex(of: ":") else { return nil }
+        let user = String(trimmed[..<sep]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let pass = String(trimmed[trimmed.index(after: sep)...])
+        guard !user.isEmpty, !pass.isEmpty, !user.contains(" ") else { return nil }
+        return (user, pass)
+    }
+
+    private func resolvePanSouBearerToken(
+        base: String,
+        source: SearchSourceConfig,
+        forceRefresh: Bool = false
+    ) async throws -> String? {
+        let raw = source.authToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+
+        guard let creds = Self.parseCredentialPair(raw) else {
+            // Already a Bearer / JWT token
+            return raw
+        }
+
+        let cacheKey = "\(base)::\(creds.username)"
+        if !forceRefresh, let cached = await PanSouAuthCache.shared.token(for: cacheKey) {
+            return cached
+        }
+
+        let loginEndpoint = base.hasSuffix("/api/search")
+            ? base.replacingOccurrences(of: "/api/search", with: "/api/auth/login")
+            : "\(base)/api/auth/login"
+        guard let url = URL(string: loginEndpoint) else {
+            throw URLError(.badURL)
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "username": creds.username,
+            "password": creds.password
+        ])
+
+        let (data, response) = try await session.data(for: req)
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            throw SearchSourceError.authFailed(msg ?? "HTTP \(http.statusCode)")
+        }
+
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = json["token"] as? String, !token.isEmpty else {
+            throw SearchSourceError.authFailed("未返回有效令牌")
+        }
+
+        let expiresAt: Date
+        if let ts = json["expires_at"] as? TimeInterval, ts > Date().timeIntervalSince1970 {
+            expiresAt = Date(timeIntervalSince1970: ts)
+        } else if let tsInt = json["expires_at"] as? Int, TimeInterval(tsInt) > Date().timeIntervalSince1970 {
+            expiresAt = Date(timeIntervalSince1970: TimeInterval(tsInt))
+        } else {
+            expiresAt = Date().addingTimeInterval(3600)
+        }
+        await PanSouAuthCache.shared.set(token, expiresAt: expiresAt, for: cacheKey)
+        return token
+    }
+
+    private func searchPanSou(
+        keyword: String,
+        source: SearchSourceConfig,
+        onlyQuark: Bool,
+        hasRetriedAuth: Bool = false
+    ) async throws -> [NetdiskResult] {
         let base = source.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let endpoint = base.hasSuffix("/api/search") ? base : "\(base)/api/search"
         guard let url = URL(string: endpoint) else {
@@ -133,23 +259,46 @@ nonisolated struct SearchAggregator {
             body["channels"] = channels
         }
 
+        let bearerToken = try await resolvePanSouBearerToken(base: base, source: source, forceRefresh: hasRetriedAuth)
+
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !source.authToken.isEmpty {
-            request.setValue("Bearer \(source.authToken)", forHTTPHeaderField: "Authorization")
+        if let bearerToken {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await session.data(for: request)
-        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            // Fallback to GET if server doesn't accept POST
-            return try await searchPanSouGET(endpoint: endpoint, keyword: keyword, source: source, onlyQuark: onlyQuark)
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 {
+                if !hasRetriedAuth, let creds = Self.parseCredentialPair(source.authToken) {
+                    await PanSouAuthCache.shared.clear(for: "\(base)::\(creds.username)")
+                    return try await searchPanSou(keyword: keyword, source: source, onlyQuark: onlyQuark, hasRetriedAuth: true)
+                }
+                if source.authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    throw SearchSourceError.authRequired
+                }
+                if Self.parseCredentialPair(source.authToken) == nil && !source.authToken.contains(".") {
+                    throw SearchSourceError.authFailed("若为账号密码认证，请填写「账号:密码」（如 admin:密码）")
+                }
+                throw SearchSourceError.authFailed("令牌或账号密码无效")
+            }
+            if http.statusCode >= 400 {
+                // Fallback to GET if server doesn't accept POST
+                return try await searchPanSouGET(endpoint: endpoint, keyword: keyword, source: source, bearerToken: bearerToken, onlyQuark: onlyQuark)
+            }
         }
         return Self.parsePanSouResponse(data: data, sourceName: source.name, onlyQuark: onlyQuark || source.onlyQuark)
     }
 
-    private func searchPanSouGET(endpoint: String, keyword: String, source: SearchSourceConfig, onlyQuark: Bool) async throws -> [NetdiskResult] {
+    private func searchPanSouGET(
+        endpoint: String,
+        keyword: String,
+        source: SearchSourceConfig,
+        bearerToken: String?,
+        onlyQuark: Bool
+    ) async throws -> [NetdiskResult] {
         guard var comps = URLComponents(string: endpoint) else { throw URLError(.badURL) }
         var items = [URLQueryItem(name: "kw", value: keyword), URLQueryItem(name: "res", value: "merge")]
         if onlyQuark || source.onlyQuark {
@@ -158,10 +307,20 @@ nonisolated struct SearchAggregator {
         comps.queryItems = items
         guard let url = comps.url else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
-        if !source.authToken.isEmpty {
-            req.setValue("Bearer \(source.authToken)", forHTTPHeaderField: "Authorization")
+        if let bearerToken {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
-        let (data, _) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req)
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 {
+                throw source.authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? SearchSourceError.authRequired
+                    : SearchSourceError.authFailed("令牌或账号密码无效")
+            }
+            if http.statusCode >= 400 {
+                throw SearchSourceError.httpError(http.statusCode)
+            }
+        }
         return Self.parsePanSouResponse(data: data, sourceName: source.name, onlyQuark: onlyQuark || source.onlyQuark)
     }
 

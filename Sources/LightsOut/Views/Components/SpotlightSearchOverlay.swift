@@ -47,14 +47,21 @@ struct SpotlightSearchOverlay: View {
         VStack(spacing: 0) {
                 // Search header
                 HStack(spacing: 12) {
-                    Image(systemName: isSearching || isParsingShare ? "arrow.trianglehead.2.clockwise" : "magnifyingglass")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(LightsOutTheme.accent)
-                        .symbolEffect(.rotate, isActive: isSearching || isParsingShare)
+                    ZStack {
+                        if isSearching || isParsingShare {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(LightsOutTheme.accent)
+                        }
+                    }
+                    .frame(width: 22, height: 22)
 
                     TextField("搜索影片，或直接粘贴夸克分享链接…", text: $query)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 18, weight: .medium))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
                         .focused($isFieldFocused)
                         .onSubmit {
@@ -72,7 +79,7 @@ struct SpotlightSearchOverlay: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 16))
-                                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme).opacity(0.65))
                         }
                         .buttonStyle(.plain)
                     }
@@ -96,9 +103,12 @@ struct SpotlightSearchOverlay: View {
                         Text("ESC")
                             .font(.system(size: 10.5, weight: .bold, design: .rounded))
                             .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(LightsOutTheme.subtleCard(for: scheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
                     }
                     .buttonStyle(.plain)
                 }
@@ -194,31 +204,21 @@ struct SpotlightSearchOverlay: View {
                 }
 
                 // Body area
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if !searchErrors.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(searchErrors, id: \.self) { err in
-                                    Label(err, systemImage: "exclamationmark.triangle.fill")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(.orange)
-                                }
+                if isSearching {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .controlSize(.regular)
+                        Text("正在并发搜索网盘资源…")
+                            .font(.system(size: 13))
+                            .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 320, maxHeight: 320)
+                } else if !filteredResults.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if !searchErrors.isEmpty {
+                                searchErrorBanner
                             }
-                            .padding(.horizontal, 18)
-                            .padding(.top, 8)
-                        }
-
-                        if isSearching {
-                            VStack(spacing: 12) {
-                                ProgressView()
-                                    .controlSize(.regular)
-                                Text("正在并发搜索网盘资源…")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 48)
-                        } else if !filteredResults.isEmpty {
                             LazyVStack(spacing: 8) {
                                 ForEach(filteredResults) { result in
                                     resultRow(result)
@@ -226,109 +226,127 @@ struct SpotlightSearchOverlay: View {
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
-                        } else if hasSearched {
-                            VStack(spacing: 10) {
-                                Image(systemName: store.settings.searchSources.filter(\.isEnabled).isEmpty ? "tray" : "magnifyingglass")
-                                    .font(.system(size: 32))
-                                    .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
-                                if store.settings.searchSources.filter(\.isEnabled).isEmpty {
-                                    Text("尚未配置搜索源")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                                    Text("你可以直接粘贴夸克分享链接立即解析，或前往「我的 → 搜索源」添加第三方聚合 / CMS 接口。")
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                                        .multilineTextAlignment(.center)
-                                        .frame(maxWidth: 420)
-                                    Button("去添加搜索源") {
-                                        dismiss()
-                                        withAnimation(.easeInOut(duration: 0.24)) {
-                                            store.selectedTab = .settings
-                                        }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(LightsOutTheme.accent)
-                                    .padding(.top, 4)
-                                } else {
-                                    Text("没有找到匹配的资源")
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                                    Text("可以换个关键词，或尝试切换到「全部」筛选。")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
-                                }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 48)
-                        } else {
-                            // Idle state: recent searches + helpful quick actions
-                            VStack(alignment: .leading, spacing: 14) {
-                                if !store.settings.recentSearches.isEmpty {
-                                    HStack {
-                                        Text("最近搜索")
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                                        Spacer()
-                                        Button("清空") {
-                                            store.settings.recentSearches.removeAll()
-                                        }
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
-                                        .buttonStyle(.plain)
-                                    }
-                                    FlowChipRow(chips: store.settings.recentSearches) { chip in
-                                        query = chip
-                                        submitQuery()
-                                    }
-                                }
-
-                                HStack(spacing: 10) {
-                                    quickTipCard(
-                                        icon: "link",
-                                        title: "粘贴夸克分享链接",
-                                        detail: "支持自动识别提取码，解析后即可原画播放"
-                                    )
-                                    Button {
-                                        dismiss()
-                                        withAnimation(.easeInOut(duration: 0.24)) {
-                                            store.selectedTab = .settings
-                                        }
-                                    } label: {
-                                        quickTipCard(
-                                            icon: "square.stack.3d.up.fill",
-                                            title: "多源并发聚合",
-                                            detail: store.settings.searchSources.isEmpty
-                                                ? "点此去「我的」添加第三方搜索或 CMS 接口"
-                                                : "当前已启用 \(enabledSources.count) 个搜索源，点此管理"
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(18)
                         }
                     }
+                    .frame(maxHeight: 420)
+                } else if hasSearched {
+                    VStack(spacing: 12) {
+                        if !searchErrors.isEmpty {
+                            searchErrorBanner
+                                .padding(.bottom, 8)
+                        }
+                        Spacer(minLength: 0)
+                        VStack(spacing: 10) {
+                            Image(systemName: store.settings.searchSources.filter(\.isEnabled).isEmpty ? "tray" : "magnifyingglass")
+                                .font(.system(size: 32))
+                                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                            if store.settings.searchSources.filter(\.isEnabled).isEmpty {
+                                Text("尚未配置搜索源")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                                Text("你可以直接粘贴夸克分享链接立即解析，或前往「我的 → 搜索」添加第三方聚合 / CMS 接口。")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: 420)
+                                Button("去添加搜索源") {
+                                    dismiss()
+                                    withAnimation(.easeInOut(duration: 0.24)) {
+                                        store.selectedTab = .settings
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(LightsOutTheme.accent)
+                                .padding(.top, 4)
+                            } else {
+                                Text("没有找到匹配的资源")
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                                Text("可以换个关键词，或尝试切换到「全部」筛选。")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 320, maxHeight: 360)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            if !searchErrors.isEmpty {
+                                searchErrorBanner
+                            }
+                            // Idle state: recent searches + helpful quick actions
+                            if !store.settings.recentSearches.isEmpty {
+                                HStack {
+                                    Text("最近搜索")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                    Spacer()
+                                    Button("清空") {
+                                        store.settings.recentSearches.removeAll()
+                                    }
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                                    .buttonStyle(.plain)
+                                }
+                                FlowChipRow(chips: store.settings.recentSearches) { chip in
+                                    query = chip
+                                    submitQuery()
+                                }
+                            }
+
+                            HStack(spacing: 10) {
+                                quickTipCard(
+                                    icon: "link",
+                                    title: "粘贴夸克分享链接",
+                                    detail: "支持自动识别提取码，解析后即可原画播放"
+                                )
+                                Button {
+                                    dismiss()
+                                    withAnimation(.easeInOut(duration: 0.24)) {
+                                        store.selectedTab = .settings
+                                    }
+                                } label: {
+                                    quickTipCard(
+                                        icon: "square.stack.3d.up.fill",
+                                        title: "多源并发聚合",
+                                        detail: store.settings.searchSources.isEmpty
+                                            ? "点此去「我的」添加第三方搜索或 CMS 接口"
+                                            : "当前已启用 \(enabledSources.count) 个搜索源，点此管理"
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(18)
+                    }
+                    .frame(maxHeight: 420)
                 }
-                .frame(maxHeight: 420)
             }
             .frame(width: 700)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .background {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(.regularMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(
+                                scheme == .dark
+                                    ? Color(red: 0.09, green: 0.10, blue: 0.13).opacity(0.84)
+                                    : Color.white.opacity(0.88)
+                            )
+                    )
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
                     .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(scheme == .dark ? 0.28 : 0.78),
-                                Color.white.opacity(scheme == .dark ? 0.08 : 0.20)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.9
+                        scheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.09),
+                        lineWidth: 0.8
                     )
             )
-            .shadow(color: Color.black.opacity(scheme == .dark ? 0.55 : 0.22), radius: 42, y: 20)
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.55 : 0.22), radius: 38, y: 18)
             .padding(.horizontal, 28)
             .padding(.bottom, 40)
         .onAppear {
@@ -343,6 +361,36 @@ struct SpotlightSearchOverlay: View {
             dismiss()
             return .handled
         }
+    }
+
+    private var searchErrorBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(searchErrors, id: \.self) { err in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(scheme == .dark ? Color.orange : Color(red: 0.78, green: 0.36, blue: 0.02))
+                        .padding(.top, 1)
+                    Text(err)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(scheme == .dark ? Color(red: 1.0, green: 0.80, blue: 0.50) : Color(red: 0.56, green: 0.25, blue: 0.0))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    Color.orange.opacity(scheme == .dark ? 0.16 : 0.10),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(scheme == .dark ? 0.32 : 0.24), lineWidth: 0.7)
+                )
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 12)
     }
 
     private func resultRow(_ result: NetdiskResult) -> some View {

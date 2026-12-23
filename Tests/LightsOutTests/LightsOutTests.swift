@@ -97,6 +97,11 @@ struct APIParserTests {
         #expect(quarkOnly[0].provider == .quark)
         #expect(quarkOnly[0].passcode == "abcd")
         #expect(quarkOnly[0].qualityTags.contains("4K"))
+
+        let creds = SearchAggregator.parseCredentialPair("admin:my:pass123")
+        #expect(creds?.username == "admin")
+        #expect(creds?.password == "my:pass123")
+        #expect(SearchAggregator.parseCredentialPair("eyJhbGciOiJIUzI1NiJ9.token") == nil)
     }
 
     @Test func `parses dandanplay comments json`() {

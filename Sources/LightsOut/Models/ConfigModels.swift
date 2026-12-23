@@ -260,15 +260,15 @@ enum AppVersionInfo {
     static let githubURL = "https://github.com/limoest/LightsOut"
 
     static let currentVersion: String = {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.2"
     }()
 
     static let releaseNotes: [String] = [
-        "修复 iCloud 同步与恢复时可能丢失 API 密钥和接口配置的问题，支持恢复前预览备份摘要与「缺少密钥」提示。",
-        "修复检查更新因 GitHub API 匿名限流提示「请求过于频繁」的问题，改为免限流跳转检测。",
-        "修复首次使用引导页底部按钮被裁切的问题，并统一「我的」中搜索 / 海报 / 弹幕 / 字幕的编号引导样式。",
-        "接口添加弹窗内置常用示例与一键申请/部署链接（danmu_api、弹弹play DevCenter、射手网、OpenSubtitles、TMDB）。",
-        "字幕新增「默认开启字幕」与播放器内显示开关，精简设置页文案与豆瓣 ID 输入框宽度。"
+        "修复夸克分享解析出现「非法token」的问题（严格编码 Base64 参数）。",
+        "播放器支持原画格式（如 MKV）无法直解时自动切换至 4K / 2K / 超清 转码流。",
+        "播放器新增缓冲实时网速、分辨率 / 帧率 / 码率显示与杜比视界 DV 标记提示。",
+        "搜索源新增「无需认证 / 账号密码 / Token」分段切换，原生支持 PanSou 登录换取 JWT 与过期续期。",
+        "优化搜索弹窗磨砂质感、加载居中与弹幕多源自动回退（清晰提示 HTTP 403 等错误）。"
     ]
 }
 

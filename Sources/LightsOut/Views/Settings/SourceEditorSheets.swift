@@ -1,6 +1,22 @@
 import AppKit
 import SwiftUI
 
+private enum SourceAuthMode: String, CaseIterable, Identifiable {
+    case none
+    case account
+    case token
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: "无需认证"
+        case .account: "账号密码"
+        case .token: "Token"
+        }
+    }
+}
+
 struct SourceEditorSheet: View {
     let source: SearchSourceConfig?
     let onSave: (SearchSourceConfig) -> Void
@@ -10,7 +26,10 @@ struct SourceEditorSheet: View {
     @State private var name: String = ""
     @State private var baseURL: String = ""
     @State private var type: SearchSourceType = .panSou
-    @State private var authToken: String = ""
+    @State private var authMode: SourceAuthMode = .none
+    @State private var username: String = ""
+    @State private var password: String = ""
+    @State private var bearerToken: String = ""
     @State private var onlyQuark: Bool = true
     @State private var customChannels: String = ""
     @State private var showAdvanced: Bool = false
@@ -53,13 +72,53 @@ struct SourceEditorSheet: View {
                 Toggle("仅显示夸克链接", isOn: $onlyQuark)
 
                 DisclosureGroup("高级选项（通常不用填）", isExpanded: $showAdvanced) {
-                    SecureField("认证 Token", text: $authToken, prompt: Text("对方要求密码才填"))
+                    HStack(spacing: 12) {
+                        Text("认证方式")
+                        Spacer()
+                        HStack(spacing: 4) {
+                            ForEach(SourceAuthMode.allCases) { mode in
+                                let isSelected = authMode == mode
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        authMode = mode
+                                    }
+                                } label: {
+                                    Text(mode.title)
+                                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? .white : .primary)
+                                        .padding(.horizontal, 10)
+                                        .frame(height: 24)
+                                        .background(
+                                            isSelected ? LightsOutTheme.accent : Color.clear,
+                                            in: .capsule
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(3)
+                        .background(Color.primary.opacity(0.06), in: .capsule)
+                    }
+
+                    switch authMode {
+                    case .none:
+                        EmptyView()
+                    case .account:
+                        TextField("账号", text: $username, prompt: Text("例如 admin"))
+                        SecureField("密码", text: $password, prompt: Text("输入登录密码"))
+                    case .token:
+                        SecureField("Token", text: $bearerToken, prompt: Text("粘贴 JWT / Bearer Token"))
+                    }
+
                     if type == .panSou {
                         TextField("指定频道", text: $customChannels, prompt: Text("可选，英文逗号分隔"))
                     }
                 }
             }
             .formStyle(.grouped)
+            .scrollDisabled(true)
+            .scrollContentBackground(.hidden)
+            .fixedSize(horizontal: false, vertical: true)
 
             HStack {
                 Spacer()
@@ -72,7 +131,16 @@ struct SourceEditorSheet: View {
                     updated.name = trimmedName.isEmpty ? SearchSourceImporter.inferName(for: trimmedURL) : trimmedName
                     updated.baseURL = trimmedURL
                     updated.type = type
-                    updated.authToken = authToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                    switch authMode {
+                    case .none:
+                        updated.authToken = ""
+                    case .account:
+                        let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let p = password.trimmingCharacters(in: .whitespacesAndNewlines)
+                        updated.authToken = (!u.isEmpty && !p.isEmpty) ? "\(u):\(p)" : ""
+                    case .token:
+                        updated.authToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
                     updated.onlyQuark = onlyQuark
                     updated.customChannels = customChannels.trimmingCharacters(in: .whitespacesAndNewlines)
                     onSave(updated)
@@ -90,10 +158,26 @@ struct SourceEditorSheet: View {
             name = source.name
             baseURL = source.baseURL
             type = source.type
-            authToken = source.authToken
             onlyQuark = source.onlyQuark
             customChannels = source.customChannels
-            showAdvanced = !source.authToken.isEmpty || !source.customChannels.isEmpty
+
+            let rawAuth = source.authToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawAuth.isEmpty {
+                authMode = .none
+            } else if let creds = SearchAggregator.parseCredentialPair(rawAuth) {
+                authMode = .account
+                username = creds.username
+                password = creds.password
+            } else if rawAuth.contains(".") {
+                authMode = .token
+                bearerToken = rawAuth
+            } else {
+                // Legacy/mistaken plain password without username prefix
+                authMode = .account
+                username = "admin"
+                password = rawAuth
+            }
+            showAdvanced = !rawAuth.isEmpty || !source.customChannels.isEmpty
         }
     }
 }

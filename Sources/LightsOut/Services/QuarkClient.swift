@@ -45,6 +45,12 @@ actor QuarkClient {
         self.session = URLSession(configuration: config)
     }
 
+    private static func encodeQueryValue(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
     static func playbackHeaders(cookie: String) -> [String: String] {
         [
             "Cookie": cookie,
@@ -128,7 +134,7 @@ actor QuarkClient {
 
     func listFiles(parentID: String = "0", cookie: String, page: Int = 1, size: Int = 100) async throws -> [NetdiskFile] {
         guard !cookie.isEmpty else { throw QuarkError.missingCookie }
-        let encodedParent = parentID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "0"
+        let encodedParent = Self.encodeQueryValue(parentID)
         let urlString = "\(Self.driveBase)/file/sort?pr=ucpro&fr=pc&pdir_fid=\(encodedParent)&_page=\(page)&_size=\(size)&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,file_name:asc"
         let json = try await fetchJSON(urlString: urlString, method: "GET", cookie: cookie)
         try ensureSuccess(json)
@@ -164,7 +170,7 @@ actor QuarkClient {
 
     func searchOwnFiles(keyword: String, cookie: String) async throws -> [NetdiskFile] {
         guard !cookie.isEmpty else { throw QuarkError.missingCookie }
-        let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        let encoded = Self.encodeQueryValue(keyword)
         let urlString = "\(Self.driveBase)/file/search?pr=ucpro&fr=pc&q=\(encoded)&_page=1&_size=80&_fetch_total=1&_sort=file_type:asc,updated_at:desc"
         let json = try await fetchJSON(urlString: urlString, method: "GET", cookie: cookie)
         try ensureSuccess(json)
@@ -237,8 +243,10 @@ actor QuarkClient {
         results: inout [NetdiskFile]
     ) async throws {
         guard depth <= 3, results.count < 200 else { return }
-        let encodedToken = stoken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? stoken
-        let urlString = "\(Self.driveBase)/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=\(pwdID)&stoken=\(encodedToken)&pdir_fid=\(pdirFid)&force=0&_page=1&_size=100&_fetch_total=1&_sort=file_type:asc,file_name:asc"
+        let encodedToken = Self.encodeQueryValue(stoken)
+        let encodedPwdID = Self.encodeQueryValue(pwdID)
+        let encodedParent = Self.encodeQueryValue(pdirFid)
+        let urlString = "\(Self.driveBase)/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=\(encodedPwdID)&stoken=\(encodedToken)&pdir_fid=\(encodedParent)&force=0&_page=1&_size=100&_fetch_total=1&_sort=file_type:asc,file_name:asc"
         let json = try await fetchJSON(urlString: urlString, method: "GET", cookie: cookie)
         try ensureSuccess(json)
 
@@ -339,8 +347,9 @@ actor QuarkClient {
         // Poll task completion
         for attempt in 0..<25 {
             try await Task.sleep(for: .milliseconds(attempt == 0 ? 350 : 600))
+            let encodedTaskID = Self.encodeQueryValue(taskID)
             let taskJSON = try await fetchJSON(
-                urlString: "\(Self.driveBase)/task?pr=ucpro&fr=pc&task_id=\(taskID)&retry_index=\(attempt)",
+                urlString: "\(Self.driveBase)/task?pr=ucpro&fr=pc&task_id=\(encodedTaskID)&retry_index=\(attempt)",
                 method: "GET",
                 cookie: cookie
             )

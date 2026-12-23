@@ -266,6 +266,26 @@ final class AppStore {
         return (tmdbAPIKey, settings.metadataProxyURL)
     }
 
+    /// Resolves all enabled danmaku endpoints in order (for automatic fallback & multi-source search).
+    func activeDanmakuCredentials() -> [(name: String, serverURL: String, appID: String, appSecret: String)] {
+        var list: [(name: String, serverURL: String, appID: String, appSecret: String)] = []
+        for ep in settings.danmaku.endpoints where ep.isEnabled {
+            let url = ep.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !url.isEmpty {
+                list.append((
+                    ep.name,
+                    url,
+                    endpointSecret(for: ep.id, field: "appID"),
+                    endpointSecret(for: ep.id, field: "appSecret")
+                ))
+            }
+        }
+        if list.isEmpty, let legacy = activeDanmakuCredential() {
+            list.append(("弹幕接口", legacy.serverURL, legacy.appID, legacy.appSecret))
+        }
+        return list
+    }
+
     /// Resolves active danmaku server & optional credentials from editable endpoint list.
     func activeDanmakuCredential() -> (serverURL: String, appID: String, appSecret: String)? {
         if let active = settings.danmaku.endpoints.first(where: \.isEnabled) {

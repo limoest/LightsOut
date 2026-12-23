@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/limoest/LightsOut/releases/download/v1.4.1/LightsOut-v1.4.1-arm64.dmg"><strong>下载最新 DMG（v1.4.1）</strong></a>
+  <a href="https://github.com/limoest/LightsOut/releases/download/v1.4.2/LightsOut-v1.4.2-arm64.dmg"><strong>下载最新 DMG（v1.4.2）</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/limoest/LightsOut/releases">所有版本</a>
   &nbsp;·&nbsp;
@@ -63,7 +63,7 @@ SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk swift test
 # 编译并打包 dist/关灯.app
 ./scripts/build_app.sh
 
-# 打包可分发的 DMG 安装镜像（dist/关灯-v1.4.1-arm64.dmg）
+# 打包可分发的 DMG 安装镜像（dist/关灯-v1.4.2-arm64.dmg）
 ./scripts/build_dmg.sh
 ```
 

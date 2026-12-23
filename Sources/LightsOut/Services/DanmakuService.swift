@@ -1,6 +1,22 @@
 import CryptoKit
 import Foundation
 
+enum DanmakuServiceError: LocalizedError, Sendable {
+    case httpAuthFailed(Int)
+    case httpError(Int)
+    case emptyBody
+    case invalidJSON
+
+    var errorDescription: String? {
+        switch self {
+        case let .httpAuthFailed(code): "接口拒绝访问或鉴权未通过（HTTP \(code)），请检查 AppId/AppSecret 或审核状态"
+        case let .httpError(code): "弹幕接口返回错误（HTTP \(code)）"
+        case .emptyBody: "弹幕接口返回空内容"
+        case .invalidJSON: "弹幕接口返回的数据格式无法识别"
+        }
+    }
+}
+
 nonisolated struct DanmakuService {
     private let session: URLSession
 
@@ -8,6 +24,20 @@ nonisolated struct DanmakuService {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 12
         self.session = URLSession(configuration: config)
+    }
+
+    private func ensureValidResponse(data: Data, response: URLResponse) throws {
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw DanmakuServiceError.httpAuthFailed(http.statusCode)
+            }
+            if http.statusCode >= 400 {
+                throw DanmakuServiceError.httpError(http.statusCode)
+            }
+        }
+        guard !data.isEmpty else {
+            throw DanmakuServiceError.emptyBody
+        }
     }
 
     func searchAnime(
@@ -26,7 +56,8 @@ nonisolated struct DanmakuService {
         var req = URLRequest(url: url)
         applyAuthHeaders(to: &req, path: "/api/v2/search/anime", appID: appID, appSecret: appSecret)
 
-        let (data, _) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req)
+        try ensureValidResponse(data: data, response: response)
         return try Self.parseSearchAnimeResponse(data: data)
     }
 
@@ -43,11 +74,12 @@ nonisolated struct DanmakuService {
         var req = URLRequest(url: url)
         applyAuthHeaders(to: &req, path: path, appID: appID, appSecret: appSecret)
 
-        let (data, _) = try await session.data(for: req)
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let (data, response) = try await session.data(for: req)
+        try ensureValidResponse(data: data, response: response)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let bangumi = json["bangumi"] as? [String: Any],
               let eps = bangumi["episodes"] as? [[String: Any]] else {
-            return []
+            throw DanmakuServiceError.invalidJSON
         }
         return eps.compactMap { ep in
             guard let id = ep["episodeId"] as? Int,
@@ -71,13 +103,14 @@ nonisolated struct DanmakuService {
         var req = URLRequest(url: url)
         applyAuthHeaders(to: &req, path: path, appID: appID, appSecret: appSecret)
 
-        let (data, _) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req)
+        try ensureValidResponse(data: data, response: response)
         return Self.parseCommentsResponse(data: data)
     }
 
     static func parseSearchAnimeResponse(data: Data) throws -> [DanmakuSearchAnime] {
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return []
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DanmakuServiceError.invalidJSON
         }
         let animes = (json["animes"] as? [[String: Any]]) ?? []
         return animes.compactMap { dict in
