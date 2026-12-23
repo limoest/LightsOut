@@ -167,7 +167,7 @@ actor QuarkClient {
               let list = data["list"] as? [[String: Any]] else {
             return ([], 0)
         }
-        let files = list.compactMap { dict in
+        let files: [NetdiskFile] = list.compactMap { dict in
             guard let fid = dict["fid"] as? String,
                   let name = dict["file_name"] as? String else { return nil }
             let fileType = (dict["file_type"] as? Int) ?? ((dict["dir"] as? Bool == true) ? 0 : 1)
@@ -221,7 +221,7 @@ actor QuarkClient {
               let list = data["list"] as? [[String: Any]] else {
             return ([], 0)
         }
-        let files = list.compactMap { dict in
+        let files: [NetdiskFile] = list.compactMap { dict in
             guard let fid = dict["fid"] as? String,
                   let name = dict["file_name"] as? String else { return nil }
             let isFolder = (dict["file_type"] as? Int) == 0 || (dict["dir"] as? Bool == true)
