@@ -621,3 +621,124 @@ struct ResumePositionTests {
         #expect(AppStore.episodeNumber(in: "") == nil)
     }
 }
+
+@Suite("Search Ranking")
+struct SearchRankingTests {
+    private func result(
+        title: String,
+        cleanTitle: String,
+        shareURL: String? = nil,
+        provider: CloudDriveProvider = .baidu,
+        sourceName: String = "源A",
+        qualityTags: [String] = [],
+        year: Int? = nil
+    ) -> NetdiskResult {
+        NetdiskResult(
+            id: "\(sourceName)-\(title)-\(year.map(String.init) ?? "unknown")",
+            title: title,
+            cleanTitle: cleanTitle,
+            shareURL: shareURL,
+            directPlayURL: nil,
+            passcode: nil,
+            provider: provider,
+            sourceName: sourceName,
+            qualityTags: qualityTags,
+            sizeText: nil,
+            updatedAtText: nil,
+            posterURL: nil,
+            year: year,
+            overview: nil,
+            rawEpisodes: []
+        )
+    }
+
+    @Test func `exact title outranks merely related 4K quark result`() {
+        let exact = result(title: "三体", cleanTitle: "三体", year: 2023)
+        let related = result(
+            title: "三体解说全集 4K HDR 杜比原画",
+            cleanTitle: "三体解说全集",
+            provider: .quark,
+            qualityTags: ["4K", "HDR", "杜比", "原画", "全集"],
+            year: 2023
+        )
+        #expect(
+            SearchAggregator.score(exact, keyword: "三体")
+                > SearchAggregator.score(related, keyword: "三体")
+        )
+    }
+
+    @Test func `query year boosts matching year above unknown and mismatched`() {
+        let matching = result(title: "三体", cleanTitle: "三体", year: 2023)
+        let unknown = result(title: "三体", cleanTitle: "三体")
+        let mismatched = result(title: "三体", cleanTitle: "三体", year: 1999)
+        let keyword = "三体 2023"
+        #expect(SearchAggregator.score(matching, keyword: keyword)
+            > SearchAggregator.score(unknown, keyword: keyword))
+        #expect(SearchAggregator.score(unknown, keyword: keyword)
+            > SearchAggregator.score(mismatched, keyword: keyword))
+    }
+
+    @Test func `same title different years are never merged`() {
+        let remake = result(title: "三体", cleanTitle: "三体", year: 2023)
+        let original = result(title: "三体", cleanTitle: "三体", year: 1999)
+        #expect(SearchAggregator.deduplicated([remake, original]).count == 2)
+    }
+
+    @Test func `duplicate share URL and duplicate title year source merge`() {
+        let first = result(title: "三体", cleanTitle: "三体", shareURL: "https://pan.quark.cn/s/abc", year: 2023)
+        let sameLink = result(title: "三体 4K", cleanTitle: "三体", shareURL: "https://pan.quark.cn/s/abc", sourceName: "源B", year: 2023)
+        #expect(SearchAggregator.deduplicated([first, sameLink]).count == 1)
+
+        let noLink = result(title: "三体", cleanTitle: "三体", year: 2023)
+        let noLinkAgain = result(title: "三体", cleanTitle: "三体", year: 2023)
+        #expect(SearchAggregator.deduplicated([noLink, noLinkAgain]).count == 1)
+    }
+}
+
+@Suite("Danmaku Lane Math")
+struct DanmakuLaneMathTests {
+    @Test func `empty lane admits immediately`() {
+        let required = DanmakuCanvasView.requiredEntryTime(
+            after: nil, followerSpeed: 100, canvasWidth: 1000
+        )
+        #expect(required == -.infinity)
+    }
+
+    @Test func `slower follower waits for leader tail plus gap`() {
+        // Leader entered at t=10, 200pt wide at 100pt/s: tail clears the
+        // right edge (+28pt gap) at 10 + 228/100 = 12.28.
+        let leader = DanmakuCanvasView.ScrollLaneState(
+            lastEntryTime: 10, lastWidth: 200, lastSpeed: 100
+        )
+        let required = DanmakuCanvasView.requiredEntryTime(
+            after: leader, followerSpeed: 50, canvasWidth: 1000
+        )
+        #expect(abs(required - 12.28) < 0.001)
+    }
+
+    @Test func `faster follower needs extra headway to avoid rear-ending`() {
+        // Leader 100pt at 50pt/s exits tail-first at (1000+100)/50 = 22.
+        // A 100pt/s follower entering at T has its head at
+        // 1000 - 100*(22-T) then; keeping >=28pt from the left edge
+        // gives T = 22 - 972/100 = 12.28, far later than the naive
+        // tail-clear time of (100+28)/50 = 2.56.
+        let leader = DanmakuCanvasView.ScrollLaneState(
+            lastEntryTime: 0, lastWidth: 100, lastSpeed: 50
+        )
+        let required = DanmakuCanvasView.requiredEntryTime(
+            after: leader, followerSpeed: 100, canvasWidth: 1000
+        )
+        #expect(abs(required - 12.28) < 0.001)
+        #expect(required > 2.56)
+    }
+
+    @Test func `equal speed follower only waits for tail clearance`() {
+        let leader = DanmakuCanvasView.ScrollLaneState(
+            lastEntryTime: 5, lastWidth: 172, lastSpeed: 100
+        )
+        let required = DanmakuCanvasView.requiredEntryTime(
+            after: leader, followerSpeed: 100, canvasWidth: 800
+        )
+        #expect(abs(required - 7.0) < 0.001)
+    }
+}

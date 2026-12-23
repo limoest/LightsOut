@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WebKit
 
@@ -8,8 +9,17 @@ struct QuarkLoginSheet: View {
     @State private var webView = WKWebView(frame: .zero)
     @State private var isChecking: Bool = false
     @State private var statusMessage: String = "请在下方页面扫码或登录你的夸克网盘账号，完成后点击右上角「完成登录」。"
+    @State private var savedSessionExpired: Bool = false
     @State private var showManualCookie: Bool = false
     @State private var manualCookieText: String = ""
+
+    /// 相对主窗口尺寸：大窗口 900×640，小窗口留 64 边距不溢出。
+    private var sheetSize: CGSize {
+        let window = NSApp.keyWindow ?? NSApp.mainWindow
+        let w = window?.frame.width ?? 1024
+        let h = window?.frame.height ?? 800
+        return CGSize(width: max(320, min(900, w - 64)), height: max(320, min(640, h - 64)))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -20,7 +30,8 @@ struct QuarkLoginSheet: View {
                     Text(statusMessage)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .help(statusMessage)
                 }
 
                 Spacer()
@@ -30,6 +41,8 @@ struct QuarkLoginSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .help("扫码不方便时，手动粘贴 pan.quark.cn 的 Cookie")
+                .accessibilityLabel("手动粘贴夸克 Cookie")
 
                 Button("取消") {
                     dismiss()
@@ -51,6 +64,23 @@ struct QuarkLoginSheet: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
 
+            if savedSessionExpired {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text("已保存的夸克登录态已失效，请在下方重新扫码或登录后点「完成登录」。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("已保存的夸克登录态已失效，请重新登录")
+            }
+
             if showManualCookie {
                 HStack(spacing: 8) {
                     SecureField("粘贴 pan.quark.cn 的 Cookie 字符串…", text: $manualCookieText)
@@ -71,7 +101,7 @@ struct QuarkLoginSheet: View {
             QuarkWebViewContainer(webView: webView)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 900, height: 640)
+        .frame(width: sheetSize.width, height: sheetSize.height)
         .onAppear {
             Task { await prepareAndLoadLoginPage() }
         }
@@ -81,6 +111,16 @@ struct QuarkLoginSheet: View {
     /// quark.cn 的 Cookie 与站点数据，再打开登录页，避免退出后重新打开
     /// 仍是已登录状态、把旧 Cookie 又提取回来。
     private func prepareAndLoadLoginPage() async {
+        // 已保存登录态先真实校验一次：失效就明确提醒重新登录，
+        // 而不是等播放/转存时才报错。校验通过则顺手刷新账号信息。
+        if store.hasQuarkCookie, let saved = store.quarkCookie, !saved.isEmpty {
+            if let profile = try? await QuarkClient.shared.verifyAccount(cookie: saved) {
+                store.quarkProfile = profile
+                statusMessage = "当前已登录「\(profile.nickname)」，如需换账号可在下方重新登录。"
+            } else {
+                savedSessionExpired = true
+            }
+        }
         if !store.hasQuarkCookie {
             await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: "quark.cn")
         }
@@ -120,6 +160,7 @@ struct QuarkLoginSheet: View {
             let profile = try await QuarkClient.shared.verifyAccount(cookie: trimmed)
             store.saveQuarkCookie(trimmed)
             store.quarkProfile = profile
+            savedSessionExpired = false
             store.showToast("已登录「\(profile.nickname)」(\(profile.memberType ?? "正常"))")
             dismiss()
         } catch {

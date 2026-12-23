@@ -47,8 +47,36 @@ struct TrackingView: View {
         }
     }
 
+    /// Favourites grouped by kind (no model change; pure view filter).
+    enum FavoriteKindFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case movie = "电影"
+        case series = "剧集"
+        case anime = "动画"
+        case other = "其他"
+        var id: String { rawValue }
+
+        func matches(_ item: MediaItem) -> Bool {
+            switch self {
+            case .all: true
+            case .movie: item.kind == .movie
+            case .series: item.kind == .series
+            case .anime: item.kind == .anime
+            case .other: item.kind != .movie && item.kind != .series && item.kind != .anime
+            }
+        }
+    }
+
     @State private var filter: Filter = .wish
     @State private var showClearHistoryConfirm: Bool = false
+    @State private var favoriteKindFilter: FavoriteKindFilter = .all
+    // Batch selection (favourites / history)
+    @State private var isSelectingFavorites: Bool = false
+    @State private var selectedFavoriteIDs: Set<String> = []
+    @State private var showBatchUnfavoriteConfirm: Bool = false
+    @State private var isSelectingHistory: Bool = false
+    @State private var selectedHistoryIDs: Set<String> = []
+    @State private var showBatchDeleteHistoryConfirm: Bool = false
     @AppStorage("lightsout.trackingSortOption") private var sortOptionRaw: String = SortOption.recent.rawValue
     @Namespace private var segmentNS
 
@@ -119,16 +147,45 @@ struct TrackingView: View {
                     }
                     Spacer()
 
-                    if filter == .history && !store.watchHistory.isEmpty {
-                        Button("清空历史") {
-                            showClearHistoryConfirm = true
+                    if filter == .favorites && !store.favorites.isEmpty {
+                        Button(isSelectingFavorites ? "完成" : "选择") {
+                            withAnimation(LightsOutMotion.crisp) {
+                                isSelectingFavorites.toggle()
+                                if !isSelectingFavorites { selectedFavoriteIDs.removeAll() }
+                            }
                         }
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.red.opacity(0.85))
+                        .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                        .background(Color.red.opacity(0.10), in: .capsule)
+                        .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
                         .buttonStyle(.plain)
+                        .help(isSelectingFavorites ? "退出多选" : "多选批量取消收藏")
+                    } else if filter == .history && !store.watchHistory.isEmpty {
+                        HStack(spacing: 8) {
+                            Button(isSelectingHistory ? "完成" : "选择") {
+                                withAnimation(LightsOutMotion.crisp) {
+                                    isSelectingHistory.toggle()
+                                    if !isSelectingHistory { selectedHistoryIDs.removeAll() }
+                                }
+                            }
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
+                            .buttonStyle(.plain)
+                            .help(isSelectingHistory ? "退出多选" : "多选批量删除")
+                            Button("清空历史") {
+                                showClearHistoryConfirm = true
+                            }
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.red.opacity(0.85))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Color.red.opacity(0.10), in: .capsule)
+                            .buttonStyle(.plain)
+                        }
                     } else if filter == .wish || filter == .watching || filter == .watched {
                         HStack(spacing: 8) {
                             if !store.hasDoubanCookie && store.settings.doubanUserID.isEmpty {
@@ -283,35 +340,68 @@ struct TrackingView: View {
                     if currentFavorites.isEmpty {
                         emptyState(icon: "bookmark", title: "收藏清单还是空的", message: "在首页或详情页点击「追剧」，就能把想看的片子先收起来。")
                     } else {
+                        let visibleFavorites = currentFavorites.filter { favoriteKindFilter.matches($0) }
+                        VStack(alignment: .leading, spacing: 16) {
+                            favoriteKindChips(all: currentFavorites)
+                            if isSelectingFavorites {
+                                selectionBar(
+                                    selectedCount: selectedFavoriteIDs.count,
+                                    totalCount: visibleFavorites.count,
+                                    actionTitle: "批量取消收藏",
+                                    onSelectAll: { selectedFavoriteIDs = Set(visibleFavorites.map { $0.id }) },
+                                    onClearSelection: { selectedFavoriteIDs.removeAll() },
+                                    onAction: { showBatchUnfavoriteConfirm = true },
+                                    onExit: {
+                                        withAnimation(LightsOutMotion.crisp) {
+                                            isSelectingFavorites = false
+                                            selectedFavoriteIDs.removeAll()
+                                        }
+                                    }
+                                )
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
+                            if visibleFavorites.isEmpty {
+                                emptyState(icon: "bookmark", title: "这个类型还没有收藏", message: "换个类型看看，或去首页把想看的片子收进来。")
+                            } else {
                         LazyVGrid(
                             columns: [GridItem(.adaptive(minimum: 166, maximum: 205), spacing: 18)],
                             spacing: 22
                         ) {
-                            ForEach(currentFavorites) { item in
-                                // PosterCard's built-in context menu covers
-                                // open / toggle favourite / copy title.
-                                PosterCard(
-                                    item: item,
-                                    isFavorite: store.isFavorite(item),
-                                    onToggleFavorite: {
-                                        withAnimation(LightsOutMotion.crisp) {
-                                            store.toggleFavorite(item)
-                                        }
-                                    }
-                                ) {
-                                    withAnimation(.easeInOut(duration: 0.26)) {
-                                        store.selectedMediaDetail = item
-                                    }
-                                }
+                            ForEach(visibleFavorites) { item in
+                                selectableFavoriteCard(item)
                             }
                         }
+                            }
+                        }
+                        .animation(LightsOutMotion.crisp, value: isSelectingFavorites)
+                        .animation(.easeInOut(duration: 0.18), value: favoriteKindFilter)
                     }
 
                 case .history:
                     if currentHistory.isEmpty {
                         emptyState(icon: "clock", title: "暂无观看历史", message: "看过的剧集和电影会按时间倒序排列在这里。")
                     } else {
-                        historyList(currentHistory)
+                        VStack(alignment: .leading, spacing: 16) {
+                            if isSelectingHistory {
+                                selectionBar(
+                                    selectedCount: selectedHistoryIDs.count,
+                                    totalCount: currentHistory.count,
+                                    actionTitle: "批量删除",
+                                    onSelectAll: { selectedHistoryIDs = Set(currentHistory.map { $0.id }) },
+                                    onClearSelection: { selectedHistoryIDs.removeAll() },
+                                    onAction: { showBatchDeleteHistoryConfirm = true },
+                                    onExit: {
+                                        withAnimation(LightsOutMotion.crisp) {
+                                            isSelectingHistory = false
+                                            selectedHistoryIDs.removeAll()
+                                        }
+                                    }
+                                )
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
+                            historyList(currentHistory, selectable: isSelectingHistory)
+                        }
+                        .animation(LightsOutMotion.crisp, value: isSelectingHistory)
                     }
                 }
                 }
@@ -338,6 +428,49 @@ struct TrackingView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("共 \(store.watchHistory.count) 条记录将被删除，播放进度也会一并清除，此操作无法撤销。")
+        }
+        .confirmationDialog(
+            "取消收藏选中的 \(selectedFavoriteIDs.count) 部？",
+            isPresented: $showBatchUnfavoriteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("批量取消收藏", role: .destructive) {
+                let ids = selectedFavoriteIDs
+                withAnimation(LightsOutMotion.crisp) {
+                    for item in store.favorites where ids.contains(item.id) {
+                        store.toggleFavorite(item)
+                    }
+                    selectedFavoriteIDs.removeAll()
+                    isSelectingFavorites = false
+                }
+                store.showToast("已取消收藏 \(ids.count) 部")
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "删除选中的 \(selectedHistoryIDs.count) 条记录？",
+            isPresented: $showBatchDeleteHistoryConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("批量删除", role: .destructive) {
+                let ids = selectedHistoryIDs
+                withAnimation(LightsOutMotion.crisp) {
+                    for id in ids {
+                        store.removeHistory(id: id)
+                    }
+                    selectedHistoryIDs.removeAll()
+                    isSelectingHistory = false
+                }
+                store.showToast("已删除 \(ids.count) 条记录")
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .onChange(of: filter) { _, _ in
+            // Leaving a tab ends any batch selection in progress.
+            isSelectingFavorites = false
+            selectedFavoriteIDs.removeAll()
+            isSelectingHistory = false
+            selectedHistoryIDs.removeAll()
         }
     }
 
@@ -471,6 +604,142 @@ struct TrackingView: View {
         lhs.compare(rhs, options: [.numeric, .caseInsensitive], locale: Locale(identifier: "zh-Hans")) == .orderedAscending
     }
 
+    // MARK: - Favourites kind chips + batch selection
+
+    private func favoriteKindChips(all: [MediaItem]) -> some View {
+        HStack(spacing: 8) {
+            ForEach(FavoriteKindFilter.allCases) { kind in
+                let count = all.filter { kind.matches($0) }.count
+                if kind == .all || count > 0 {
+                    let isActive = favoriteKindFilter == kind
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            favoriteKindFilter = kind
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(kind.rawValue)
+                            Text("\(count)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(isActive ? LightsOutTheme.accent : LightsOutTheme.tertiaryText(for: scheme))
+                                .contentTransition(.numericText())
+                        }
+                        .font(.system(size: 12.5, weight: isActive ? .semibold : .medium))
+                        .foregroundStyle(isActive ? LightsOutTheme.primaryText(for: scheme) : LightsOutTheme.secondaryText(for: scheme))
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 6)
+                        .background(isActive ? LightsOutTheme.elevatedCard(for: scheme) : LightsOutTheme.subtleCard(for: scheme), in: .capsule)
+                        .overlay(Capsule().strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: isActive ? 0.9 : 0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("按类型筛选：\(kind.rawValue)，\(count) 部")
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func selectionBar(
+        selectedCount: Int,
+        totalCount: Int,
+        actionTitle: String,
+        onSelectAll: @escaping () -> Void,
+        onClearSelection: @escaping () -> Void,
+        onAction: @escaping () -> Void,
+        onExit: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            Text(selectedCount == 0 ? "点选要操作的项目" : "已选 \(selectedCount) 项")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                .contentTransition(.numericText())
+            Spacer()
+            Button(selectedCount >= totalCount && totalCount > 0 ? "取消全选" : "全选") {
+                withAnimation(LightsOutMotion.crisp) {
+                    if selectedCount >= totalCount && totalCount > 0 {
+                        onClearSelection()
+                    } else {
+                        onSelectAll()
+                    }
+                }
+            }
+            .font(.system(size: 12.5, weight: .medium))
+            .buttonStyle(.plain)
+            .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+            Button(actionTitle, role: .destructive) { onAction() }
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(selectedCount == 0 ? Color.secondary : Color.red.opacity(0.9))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(selectedCount == 0 ? 0.05 : 0.12), in: .capsule)
+                .buttonStyle(.plain)
+                .disabled(selectedCount == 0)
+            Button("退出", action: onExit)
+                .font(.system(size: 12.5, weight: .medium))
+                .buttonStyle(.plain)
+                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(LightsOutTheme.subtleCard(for: scheme), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+    }
+
+    private func selectionCheck(isSelected: Bool) -> some View {
+        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 21, weight: .semibold))
+            .foregroundStyle(isSelected ? LightsOutTheme.accent : Color.white.opacity(0.9))
+            .background(Circle().fill(Color.black.opacity(isSelected ? 0.18 : 0.32)))
+            .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+            .scaleEffect(isSelected ? 1.08 : 1)
+            .animation(LightsOutMotion.crisp, value: isSelected)
+    }
+
+    private func selectableFavoriteCard(_ item: MediaItem) -> some View {
+        let isSelected = selectedFavoriteIDs.contains(item.id)
+        return PosterCard(
+            item: item,
+            isFavorite: store.isFavorite(item),
+            onToggleFavorite: {
+                withAnimation(LightsOutMotion.crisp) {
+                    store.toggleFavorite(item)
+                }
+            }
+        ) {
+            withAnimation(.easeInOut(duration: 0.26)) {
+                store.selectedMediaDetail = item
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if isSelectingFavorites {
+                selectionCheck(isSelected: isSelected)
+                    .padding(8)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+            }
+        }
+        .overlay {
+            if isSelectingFavorites {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(isSelected ? LightsOutTheme.accent : Color.clear, lineWidth: 2)
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(LightsOutMotion.crisp) {
+                            if isSelected {
+                                selectedFavoriteIDs.remove(item.id)
+                            } else {
+                                selectedFavoriteIDs.insert(item.id)
+                            }
+                        }
+                    }
+            }
+        }
+        // Entry to multi-select is the header 选择 button; a long-press
+        // gesture here would fight PosterCard's own button action and
+        // open the detail sheet on release.
+        .accessibilityLabel(isSelectingFavorites ? "\(item.title)，\(isSelected ? "已选中" : "未选中")" : item.title)
+    }
+
     @ViewBuilder
     private func doubanGrid(entries: [DoubanEntry], emptyTitle: String, emptyMessage: String) -> some View {
         if entries.isEmpty {
@@ -540,15 +809,30 @@ struct TrackingView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func historyList(_ records: [WatchRecord]) -> some View {
+    private func historyList(_ records: [WatchRecord], selectable: Bool = false) -> some View {
         LazyVStack(spacing: 12) {
             ForEach(records) { record in
+                let isSelected = selectable && selectedHistoryIDs.contains(record.id)
                 Button {
-                    withAnimation(.easeInOut(duration: 0.26)) {
-                        store.selectedMediaDetail = record.item
+                    if selectable {
+                        withAnimation(LightsOutMotion.crisp) {
+                            if isSelected {
+                                selectedHistoryIDs.remove(record.id)
+                            } else {
+                                selectedHistoryIDs.insert(record.id)
+                            }
+                        }
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.26)) {
+                            store.selectedMediaDetail = record.item
+                        }
                     }
                 } label: {
                     HStack(spacing: 16) {
+                        if selectable {
+                            selectionCheck(isSelected: isSelected)
+                                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                        }
                         PosterArtworkView(
                             urlString: record.item.backdropURL ?? record.item.posterURL,
                             title: record.item.title,
@@ -597,6 +881,7 @@ struct TrackingView: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
 
+                        if !selectable {
                         Button {
                             withAnimation(LightsOutMotion.crisp) {
                                 store.removeHistory(id: record.id)
@@ -611,13 +896,15 @@ struct TrackingView: View {
                         .buttonStyle(.plain)
                         .help("删除这条观看记录")
                         .accessibilityLabel("删除《\(record.item.title)》的观看记录")
+                        }
                     }
                     .padding(12)
                     .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7)
+                            .strokeBorder(isSelected ? LightsOutTheme.accent : LightsOutTheme.cardBorder(for: scheme), lineWidth: isSelected ? 1.6 : 0.7)
                     )
+                    .animation(LightsOutMotion.crisp, value: isSelected)
                 }
                 .buttonStyle(.plain)
                 .contextMenu {

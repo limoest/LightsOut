@@ -84,20 +84,15 @@ nonisolated struct SearchAggregator {
                 case let .success(items):
                     allResults.append(contentsOf: items)
                 case let .failure(error):
+                    // Source name + error kind only; never the source URL
+                    // or its credentials.
+                    AppLog.failure(.search, "搜索源「\(name)」", error)
                     errors.append("\(name)：\(error.localizedDescription)")
                 }
             }
         }
 
-        // Deduplicate by share URL or (source + title + year). The year is
-        // part of the key so same-named titles from different years (remakes,
-        // new seasons) are never merged into one another.
-        var seen = Set<String>()
-        let deduped = allResults.filter { item in
-            let key = item.shareURL ?? item.directPlayURL
-                ?? "\(item.sourceName)::\(item.cleanTitle)::\(item.year.map(String.init) ?? "unknown")"
-            return seen.insert(key).inserted
-        }
+        let deduped = Self.deduplicated(allResults)
 
         // Title/year relevance dominates; provider and quality only break
         // ties between equally relevant results.
@@ -221,6 +216,7 @@ nonisolated struct SearchAggregator {
                 return (true, ms, "响应正常（\(items.count) 条）")
             }
         } catch {
+            AppLog.record(.search, .warning, "搜索源测试「\(source.name)」失败：\(error.localizedDescription)")
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             return (false, ms, error.localizedDescription)
         }
@@ -610,10 +606,24 @@ nonisolated struct SearchAggregator {
         return results
     }
 
+    /// Deduplicate by share URL or (source + title + year). The year is
+    /// part of the key so same-named titles from different years (remakes,
+    /// new seasons) are never merged into one another. Pure and internal
+    /// so the merge rules are unit-testable.
+    static func deduplicated(_ results: [NetdiskResult]) -> [NetdiskResult] {
+        var seen = Set<String>()
+        return results.filter { item in
+            let key = item.shareURL ?? item.directPlayURL
+                ?? "\(item.sourceName)::\(item.cleanTitle)::\(item.year.map(String.init) ?? "unknown")"
+            return seen.insert(key).inserted
+        }
+    }
+
     /// Relevance-first ranking: an exact title match must always outrank a
     /// merely-related 4K result, so title/year weights are an order of
-    /// magnitude above provider/quality weights.
-    private func score(_ result: NetdiskResult, keyword: String) -> Int {
+    /// magnitude above provider/quality weights. Pure and internal so the
+    /// ranking rules are unit-testable.
+    static func score(_ result: NetdiskResult, keyword: String) -> Int {
         var total = 0
 
         let query = Self.normalizedForMatch(keyword)

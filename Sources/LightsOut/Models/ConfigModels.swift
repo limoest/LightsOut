@@ -169,6 +169,15 @@ struct SubtitleConfig: Hashable, Codable, Sendable {
     var fontSize: Double = 24
     var offsetSeconds: Double = 0.0
     var showBackgroundPill: Bool = true
+    /// Subtitle style memory (rendered by SubtitleOverlayView; Settings UI
+    /// can bind these directly). Outline strength 0 = none, 1 = default,
+    /// up to 2 for bright scenes. Background opacity applies to the pill.
+    var outlineStrength: Double = 1.0
+    var backgroundOpacity: Double = 0.55
+    var isBold: Bool = true
+    /// Extra distance from the bottom edge, in points, on top of the
+    /// control-bar-aware base offset. Negative moves subtitles lower.
+    var bottomOffset: Double = 0.0
 
     init() {}
 
@@ -183,6 +192,11 @@ struct SubtitleConfig: Hashable, Codable, Sendable {
         fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 24
         offsetSeconds = try c.decodeIfPresent(Double.self, forKey: .offsetSeconds) ?? 0.0
         showBackgroundPill = try c.decodeIfPresent(Bool.self, forKey: .showBackgroundPill) ?? true
+        // Style fields added later; old saved data decodes with defaults.
+        outlineStrength = min(max(try c.decodeIfPresent(Double.self, forKey: .outlineStrength) ?? 1.0, 0), 2)
+        backgroundOpacity = min(max(try c.decodeIfPresent(Double.self, forKey: .backgroundOpacity) ?? 0.55, 0), 1)
+        isBold = try c.decodeIfPresent(Bool.self, forKey: .isBold) ?? true
+        bottomOffset = min(max(try c.decodeIfPresent(Double.self, forKey: .bottomOffset) ?? 0.0, -40), 160)
     }
 }
 

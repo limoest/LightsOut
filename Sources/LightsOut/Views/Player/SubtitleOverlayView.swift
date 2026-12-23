@@ -18,25 +18,36 @@ struct SubtitleOverlayView: View {
                 )
                 VStack {
                     Spacer()
+                    // Remembered style: weight, outline strength, pill
+                    // opacity and bottom offset all come from config.
+                    let outline = min(max(config.outlineStrength, 0), 2)
                     Text(cue.text)
-                        .font(.system(size: fontSize, weight: .semibold))
+                        .font(.system(size: fontSize, weight: config.isBold ? .semibold : .regular))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .lineSpacing(3)
-                        .shadow(color: .black.opacity(0.95), radius: 2, y: 1)
+                        // Layered shadows fake a text outline: one soft
+                        // drop plus four tight directional passes whose
+                        // radius/opacity scale with outlineStrength.
+                        .shadow(color: .black.opacity(0.55 + 0.4 * min(outline, 1)), radius: 1 + 2 * outline, y: 1)
+                        .shadow(color: .black.opacity(0.85 * min(outline, 1)), radius: 0.6 * outline, x: outline, y: 0)
+                        .shadow(color: .black.opacity(0.85 * min(outline, 1)), radius: 0.6 * outline, x: -outline, y: 0)
+                        .shadow(color: .black.opacity(0.85 * min(outline, 1)), radius: 0.6 * outline, x: 0, y: outline)
+                        .shadow(color: .black.opacity(0.85 * min(outline, 1)), radius: 0.6 * outline, x: 0, y: -outline)
                         .padding(.horizontal, config.showBackgroundPill ? 16 : 0)
                         .padding(.vertical, config.showBackgroundPill ? 7 : 0)
                         .background {
                             if config.showBackgroundPill {
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color.black.opacity(0.55))
+                                    .fill(Color.black.opacity(min(max(config.backgroundOpacity, 0), 1)))
                             }
                         }
                         .padding(.horizontal, 48)
                         // Lift above the bottom control bar while it is up;
                         // settle lower when chrome hides. Cue changes
-                        // themselves are never faded.
-                        .padding(.bottom, controlsVisible ? 150 : 48)
+                        // themselves are never faded. bottomOffset is the
+                        // user's remembered nudge on top of the base.
+                        .padding(.bottom, max(12, (controlsVisible ? 150 : 48) + config.bottomOffset))
                 }
                 .animation(.easeInOut(duration: 0.25), value: controlsVisible)
             }

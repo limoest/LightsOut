@@ -33,6 +33,41 @@ struct SourceEditorSheet: View {
     @State private var onlyQuark: Bool = true
     @State private var customChannels: String = ""
     @State private var showAdvanced: Bool = false
+    @State private var isTesting: Bool = false
+    @State private var testResult: (ok: Bool, latencyMs: Int, message: String)?
+
+    /// 按当前表单拼出的认证串（保存与测速共用，避免两处逻辑漂移）。
+    private var currentAuthToken: String {
+        switch authMode {
+        case .none:
+            return ""
+        case .account:
+            let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let p = password.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (!u.isEmpty && !p.isEmpty) ? "\(u):\(p)" : ""
+        case .token:
+            return bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    /// 健康状态颜色：正常绿、失败橙、未测灰（与设置列表一致）。
+    private var healthColor: Color {
+        if let result = testResult { return result.ok ? .green : .orange }
+        guard let status = source?.lastStatus else { return .secondary }
+        return status.contains("正常") ? .green : .orange
+    }
+
+    private var healthText: String {
+        if isTesting { return "正在测试连接…" }
+        if let result = testResult {
+            return result.ok ? "\(result.message) · \(result.latencyMs)ms" : "连接失败：\(result.message)"
+        }
+        if let source, let status = source.lastStatus {
+            if let ms = source.lastLatencyMs { return "上次：\(status) · \(ms)ms" }
+            return "上次：\(status)"
+        }
+        return "尚未测试"
+    }
 
     /// True for a remote http:// address (not localhost / LAN): credentials
     /// would travel in plaintext. Warning only — saving stays allowed.
@@ -83,6 +118,8 @@ struct SourceEditorSheet: View {
                         }
                     }
                     .buttonStyle(.bordered)
+                    .help("从剪贴板粘贴搜索源地址")
+                    .accessibilityLabel("粘贴搜索源地址")
                 }
 
                 if showInsecureHTTPWarning {
@@ -122,6 +159,9 @@ struct SourceEditorSheet: View {
                                         )
                                 }
                                 .buttonStyle(.plain)
+                                .help("认证方式：\(mode.title)")
+                                .accessibilityLabel("认证方式 \(mode.title)")
+                                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                             }
                         }
                         .padding(3)
@@ -148,7 +188,29 @@ struct SourceEditorSheet: View {
             .scrollContentBackground(.hidden)
             .fixedSize(horizontal: false, vertical: true)
 
-            HStack {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(healthColor)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(healthText)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(healthText)
+                Button {
+                    Task { await runConnectionTest() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isTesting { ProgressView().controlSize(.small) }
+                        Text(isTesting ? "测试中…" : "测试连接")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isTesting || baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .help("用当前填写的地址与认证测一次延迟和可用性")
+                .accessibilityLabel("测试搜索源连接")
                 Spacer()
                 Button("取消") { dismiss() }
                     .buttonStyle(.bordered)
@@ -159,15 +221,10 @@ struct SourceEditorSheet: View {
                     updated.name = trimmedName.isEmpty ? SearchSourceImporter.inferName(for: trimmedURL) : trimmedName
                     updated.baseURL = trimmedURL
                     updated.type = type
-                    switch authMode {
-                    case .none:
-                        updated.authToken = ""
-                    case .account:
-                        let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let p = password.trimmingCharacters(in: .whitespacesAndNewlines)
-                        updated.authToken = (!u.isEmpty && !p.isEmpty) ? "\(u):\(p)" : ""
-                    case .token:
-                        updated.authToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                    updated.authToken = currentAuthToken
+                    if let result = testResult {
+                        updated.lastStatus = result.ok ? result.message : "失败"
+                        updated.lastLatencyMs = result.latencyMs
                     }
                     updated.onlyQuark = onlyQuark
                     updated.customChannels = customChannels.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -180,7 +237,7 @@ struct SourceEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: max(320, min(480, ((NSApp.keyWindow ?? NSApp.mainWindow)?.frame.width ?? 1024) - 64)))
         .onAppear {
             guard let source else { return }
             name = source.name
@@ -207,5 +264,19 @@ struct SourceEditorSheet: View {
             }
             showAdvanced = !rawAuth.isEmpty || !source.customChannels.isEmpty
         }
+    }
+
+    /// 用当前表单内容测一次（不保存）：走现有 testSource，
+    /// PanSou 查健康接口/真实搜索，CMS 发一次真实搜索，结果回写到保存的源上。
+    private func runConnectionTest() async {
+        isTesting = true
+        defer { isTesting = false }
+        var probe = source ?? SearchSourceConfig(name: name, baseURL: baseURL, type: type)
+        probe.baseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        probe.type = type
+        probe.authToken = currentAuthToken
+        probe.onlyQuark = onlyQuark
+        probe.customChannels = customChannels.trimmingCharacters(in: .whitespacesAndNewlines)
+        testResult = await SearchAggregator().testSource(probe)
     }
 }

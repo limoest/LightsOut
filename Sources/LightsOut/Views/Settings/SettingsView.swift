@@ -535,6 +535,68 @@ struct SettingsView: View {
                             .tint(LightsOutTheme.accent)
                     }
                     Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(title: "字幕加粗", subtitle: "加粗后在亮画面上更易读") {
+                        Toggle("", isOn: $bindableStore.settings.subtitle.isBold)
+                            .labelsHidden()
+                            .tint(LightsOutTheme.accent)
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "描边强度",
+                        subtitle: "向右描边更重、更抗亮背景，0 为无描边"
+                    ) {
+                        HStack(spacing: 10) {
+                            Slider(value: $bindableStore.settings.subtitle.outlineStrength, in: 0...2, step: 0.1)
+                                .frame(width: 170)
+                                .tint(LightsOutTheme.accent)
+                                .accessibilityLabel("字幕描边强度")
+                            Text(String(format: "%.1f", store.settings.subtitle.outlineStrength))
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                .frame(width: 40, alignment: .trailing)
+                        }
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(title: "背景底衬", subtitle: "在字幕后垫一层半透明底，复杂画面上更清楚") {
+                        Toggle("", isOn: $bindableStore.settings.subtitle.showBackgroundPill)
+                            .labelsHidden()
+                            .tint(LightsOutTheme.accent)
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "背景不透明度",
+                        subtitle: "向右底衬更实，向左更通透"
+                    ) {
+                        HStack(spacing: 10) {
+                            Slider(value: $bindableStore.settings.subtitle.backgroundOpacity, in: 0...1)
+                                .frame(width: 170)
+                                .tint(LightsOutTheme.accent)
+                                .accessibilityLabel("字幕背景不透明度")
+                            Text("\(Int((store.settings.subtitle.backgroundOpacity * 100).rounded()))%")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                .frame(width: 40, alignment: .trailing)
+                        }
+                    }
+                    .disabled(!store.settings.subtitle.showBackgroundPill)
+                    .opacity(store.settings.subtitle.showBackgroundPill ? 1 : 0.45)
+                    Divider().opacity(0.4).padding(.horizontal, 16)
+                    settingRow(
+                        title: "底部偏移",
+                        subtitle: "向右字幕上移，向左下移，0 为默认位置"
+                    ) {
+                        HStack(spacing: 10) {
+                            Slider(value: $bindableStore.settings.subtitle.bottomOffset, in: -40...160, step: 4)
+                                .frame(width: 170)
+                                .tint(LightsOutTheme.accent)
+                                .accessibilityLabel("字幕底部偏移")
+                            Text("\(Int(store.settings.subtitle.bottomOffset.rounded()))")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                .frame(width: 40, alignment: .trailing)
+                        }
+                    }
+                    Divider().opacity(0.4).padding(.horizontal, 16)
                     endpointListBody(
                         endpoints: store.settings.subtitle.endpoints,
                         category: .subtitle,
@@ -1423,7 +1485,7 @@ struct SettingsView: View {
     }
 
     /// Cache directories this app may own under ~/Library/Caches.
-    private static var appCacheDirectories: [URL] {
+    private nonisolated static var appCacheDirectories: [URL] {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
         guard let caches else { return [] }
         var names = ["LightsOut", "app.lightsout.macos"]

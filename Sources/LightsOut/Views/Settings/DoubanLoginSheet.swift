@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WebKit
 
@@ -9,6 +10,14 @@ struct DoubanLoginSheet: View {
     @State private var isChecking: Bool = false
     @State private var statusMessage: String = "请在下方登录豆瓣账号（本机只读同步「想看 / 在看 / 看过」全部影视），完成后点击右上角「完成并同步」。"
 
+    /// 相对主窗口尺寸：大窗口 860×620，小窗口留 64 边距不溢出。
+    private var sheetSize: CGSize {
+        let window = NSApp.keyWindow ?? NSApp.mainWindow
+        let w = window?.frame.width ?? 1024
+        let h = window?.frame.height ?? 800
+        return CGSize(width: max(320, min(860, w - 64)), height: max(320, min(620, h - 64)))
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
@@ -18,7 +27,8 @@ struct DoubanLoginSheet: View {
                     Text(statusMessage)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .help(statusMessage)
                 }
 
                 Spacer()
@@ -46,7 +56,7 @@ struct DoubanLoginSheet: View {
             DoubanWebViewContainer(webView: webView)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 860, height: 620)
+        .frame(width: sheetSize.width, height: sheetSize.height)
         .onAppear {
             Task { await prepareAndLoadLoginPage() }
         }

@@ -41,6 +41,15 @@ actor QuarkClient {
 
     private let session: URLSession
 
+    /// Short-lived playable-resolution cache so next-episode prefetch
+    /// (triggered from AppStore near the end of an episode) makes the
+    /// actual switch instant. Playback URLs are signed and expire, so
+    /// the TTL stays well under their lifetime; entries are keyed by
+    /// file + quality preference and never persisted.
+    private var resolutionCache: [String: (resolutions: [PlayableResolution], expiresAt: Date)] = [:]
+    private var resolutionInFlight: [String: Task<[PlayableResolution], Error>] = [:]
+    private static let resolutionCacheTTL: TimeInterval = 10 * 60
+
     init() {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
@@ -437,9 +446,11 @@ actor QuarkClient {
                 return []
             } else if status == 3 {
                 let msg = (tData["task_title"] as? String) ?? "转存任务失败"
+                AppLog.record(.quark, .error, "夸克转存任务失败 status=3 \(msg)")
                 throw QuarkError.apiError(code: status, message: msg)
             }
         }
+        AppLog.record(.quark, .error, "夸克转存任务超时（轮询 25 次未完成）")
         throw QuarkError.saveTaskTimedOut
     }
 
@@ -460,7 +471,52 @@ actor QuarkClient {
 
     // MARK: - Playback URL Resolution (Original Download + Transcoded HLS/MP4)
 
+    /// Cached + request-coalescing front door. A next-episode prefetch
+    /// and the real switch share one in-flight request, and a switch
+    /// within the TTL returns instantly. Failures are never cached.
     func resolvePlayableResolutions(fileID: String, preferHighest: Bool, cookie: String) async throws -> [PlayableResolution] {
+        let key = "\(fileID)|\(preferHighest)"
+        if let cached = resolutionCache[key], cached.expiresAt > Date() {
+            return cached.resolutions
+        }
+        if let inFlight = resolutionInFlight[key] {
+            return try await inFlight.value
+        }
+        let task = Task { [self] in
+            try await resolvePlayableResolutionsUncached(
+                fileID: fileID, preferHighest: preferHighest, cookie: cookie
+            )
+        }
+        resolutionInFlight[key] = task
+        do {
+            let resolutions = try await task.value
+            resolutionInFlight[key] = nil
+            resolutionCache[key] = (resolutions, Date().addingTimeInterval(Self.resolutionCacheTTL))
+            // Opportunistic prune so a long binge can't grow the cache.
+            if resolutionCache.count > 24 {
+                let now = Date()
+                resolutionCache = resolutionCache.filter { $0.value.expiresAt > now }
+            }
+            return resolutions
+        } catch {
+            resolutionInFlight[key] = nil
+            throw error
+        }
+    }
+
+    /// Fire-and-forget warm-up for the next episode. Errors are logged
+    /// by the resolve path and swallowed here; the real switch retries.
+    func prefetchPlayableResolutions(fileID: String, preferHighest: Bool, cookie: String) {
+        let key = "\(fileID)|\(preferHighest)"
+        guard resolutionCache[key] == nil, resolutionInFlight[key] == nil else { return }
+        Task { [self] in
+            _ = try? await resolvePlayableResolutions(
+                fileID: fileID, preferHighest: preferHighest, cookie: cookie
+            )
+        }
+    }
+
+    private func resolvePlayableResolutionsUncached(fileID: String, preferHighest: Bool, cookie: String) async throws -> [PlayableResolution] {
         guard !cookie.isEmpty else { throw QuarkError.missingCookie }
         let headers = Self.playbackHeaders(cookie: cookie)
         var resolutions: [PlayableResolution] = []
@@ -616,6 +672,8 @@ actor QuarkClient {
                 if case let .apiError(code, _) = error, code >= 500, attempt + 1 < maxAttempts {
                     continue
                 }
+                // Path only: query strings carry file/share ids.
+                AppLog.failure(.quark, "夸克请求 \(method) \(url.path)", error)
                 throw error
             } catch {
                 lastError = error
@@ -623,6 +681,7 @@ actor QuarkClient {
                     throw QuarkError.networkFailure("请求已取消")
                 }
                 if attempt + 1 == maxAttempts {
+                    AppLog.failure(.quark, "夸克请求 \(method) \(url.path)", error)
                     throw QuarkError.networkFailure(error.localizedDescription)
                 }
             }
@@ -631,12 +690,17 @@ actor QuarkClient {
     }
 
     private func ensureSuccess(_ json: [String: Any]) throws {
+        // API-level failures for share parse / save / playback resolve all
+        // funnel through here. Only the status code and the API's own
+        // message are logged (AppLog sanitizes); never cookies or links.
         if let status = json["status"] as? Int, status >= 400 {
             let msg = (json["message"] as? String) ?? "请求失败 (\(status))"
+            AppLog.record(.quark, .error, "夸克接口失败 status=\(status) \(msg)")
             throw QuarkError.apiError(code: status, message: msg)
         }
         if let code = json["code"] as? Int, code != 0 {
             let msg = (json["message"] as? String) ?? "接口错误 (\(code))"
+            AppLog.record(.quark, .error, "夸克接口失败 code=\(code) \(msg)")
             throw QuarkError.apiError(code: code, message: msg)
         }
     }

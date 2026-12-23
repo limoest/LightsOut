@@ -66,6 +66,9 @@ final class AppStore {
     private let saveQueue = DispatchQueue(label: "com.lightsout.state-save", qos: .utility)
     private var saveTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    /// Episodes whose playable resolutions were already prefetched this
+    /// session, so progress ticks don't re-trigger the warm-up.
+    private var prefetchedEpisodeIDs: Set<String> = []
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -217,6 +220,7 @@ final class AppStore {
             }
             showToast("已同步豆瓣影视：想看 \(outcome.profile.wishCount) · 在看 \(outcome.profile.watchingCount) · 看过 \(outcome.profile.watchedCount)")
         } catch {
+            AppLog.failure(.metadata, "豆瓣同步", error)
             showToast(error.localizedDescription, isError: true)
         }
     }
@@ -473,6 +477,52 @@ final class AppStore {
         if watchHistory.count > 100 {
             watchHistory.removeLast(watchHistory.count - 100)
         }
+        maybePrefetchNextEpisode(
+            item: item,
+            sourceLineID: sourceLineID,
+            episode: episode,
+            positionSeconds: positionSeconds,
+            durationSeconds: durationSeconds
+        )
+    }
+
+    /// Near the end of an episode, warm the next episode's playable
+    /// resolutions in QuarkClient's cache so auto-advance / manual next
+    /// starts instantly instead of waiting on two API round-trips.
+    /// Only own-drive episodes are prefetched: share episodes need a
+    /// save/transfer first, and creating temp files early would fight
+    /// the player's cleanup bookkeeping. Failures are silent here; the
+    /// real switch resolves again and surfaces any error then.
+    private func maybePrefetchNextEpisode(
+        item: MediaItem,
+        sourceLineID: String?,
+        episode: MediaEpisode?,
+        positionSeconds: Double,
+        durationSeconds: Double
+    ) {
+        guard durationSeconds > 0,
+              positionSeconds / durationSeconds >= 0.75,
+              let episode,
+              let line = item.sourceLines.first(where: { $0.id == sourceLineID })
+                ?? item.sourceLines.first(where: { $0.episodes.contains(where: { $0.id == episode.id }) }),
+              let next = line.episodes.first(where: { $0.index == episode.index + 1 }),
+              let fileID = next.fileId, !fileID.isEmpty,
+              next.shareFidToken == nil,
+              !prefetchedEpisodeIDs.contains(next.id),
+              let cookie = quarkCookie, !cookie.isEmpty
+        else { return }
+        if prefetchedEpisodeIDs.count > 64 {
+            prefetchedEpisodeIDs.removeAll()
+        }
+        prefetchedEpisodeIDs.insert(next.id)
+        let preferHighest = settings.preferHighestQuality
+        Task {
+            await QuarkClient.shared.prefetchPlayableResolutions(
+                fileID: fileID,
+                preferHighest: preferHighest,
+                cookie: cookie
+            )
+        }
     }
 
     func historyRecord(for itemID: String) -> WatchRecord? {
@@ -662,7 +712,7 @@ final class AppStore {
                 try? fm.removeItem(at: url)
             }
         }
-        AppLog.general.error("Preserved undecodable state file as \(destination.lastPathComponent, privacy: .public)")
+        AppLog.record(.general, .error, "无法解码的数据文件已保留为 \(destination.lastPathComponent)")
     }
 
     /// Loads state, recovering from `state.json.bak` when the main file is
@@ -681,12 +731,15 @@ final class AppStore {
             }
             preserveCorruptFile(at: fileURL)
             if let backup = decode(backupURL) {
+                AppLog.record(.general, .warning, "主数据文件损坏，已从 .bak 备份恢复")
                 try? fm.copyItem(at: backupURL, to: fileURL)
                 return backup
             }
+            AppLog.record(.general, .error, "主数据文件与 .bak 备份均无法解码，以默认状态启动（损坏原件已保留）")
             return PersistedState()
         }
         if let backup = decode(backupURL) {
+            AppLog.record(.general, .warning, "主数据文件缺失，已从 .bak 备份恢复")
             try? fm.copyItem(at: backupURL, to: fileURL)
             return backup
         }
@@ -711,7 +764,7 @@ final class AppStore {
                 try? fm.copyItem(at: fileURL, to: backupURL)
             }
         } catch {
-            AppLog.general.error("Failed to save state: \(error.localizedDescription, privacy: .public)")
+            AppLog.failure(.general, "保存本地数据", error)
         }
     }
 
@@ -779,6 +832,7 @@ final class AppStore {
                 }
             }
         } catch {
+            AppLog.failure(.sync, "iCloud 同步", error)
             settings.iCloudSync.lastStatus = "失败"
             if !silent {
                 showToast(error.localizedDescription, isError: true)
@@ -820,6 +874,7 @@ final class AppStore {
                 showToast("已同步到 iCloud 云盘（未上传本机密钥）")
             }
         } catch {
+            AppLog.failure(.sync, "同步到 iCloud", error)
             settings.iCloudSync.lastStatus = "失败"
             showToast(error.localizedDescription, isError: true)
         }
@@ -872,6 +927,7 @@ final class AppStore {
                 showToast("已从 iCloud 恢复数据（\(timeText)）")
             }
         } catch {
+            AppLog.failure(.sync, "从 iCloud 恢复", error)
             settings.iCloudSync.lastStatus = "恢复失败"
             showToast(error.localizedDescription, isError: true)
         }

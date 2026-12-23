@@ -86,8 +86,9 @@ struct DanmakuCanvasView: View {
     }
 
     /// Last comment admitted to a scrolling lane, used to compute when the
-    /// next comment may enter that lane without overlapping it.
-    private struct ScrollLaneState {
+    /// next comment may enter that lane without overlapping it. Internal
+    /// (with `requiredEntryTime`) so the lane math is unit-testable.
+    struct ScrollLaneState {
         var lastEntryTime: Double
         var lastWidth: CGFloat
         var lastSpeed: CGFloat
@@ -152,7 +153,7 @@ struct DanmakuCanvasView: View {
     /// behind `state`'s comment without ever overlapping it. Wider comments
     /// move faster (same transit duration), so a fast follower needs extra
     /// headway to avoid rear-ending a slower leader mid-screen.
-    private func requiredEntryTime(
+    static func requiredEntryTime(
         after state: ScrollLaneState?,
         followerSpeed: CGFloat,
         canvasWidth: CGFloat

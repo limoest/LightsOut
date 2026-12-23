@@ -23,7 +23,7 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
     /// asks for PiP.
     func prepare(playerLayer: AVPlayerLayer) {
         guard Self.isSupported, controller == nil else { return }
-        let pip = AVPictureInPictureController(playerLayer: playerLayer)
+        guard let pip = AVPictureInPictureController(playerLayer: playerLayer) else { return }
         pip.delegate = self
         controller = pip
     }

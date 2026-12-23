@@ -1,5 +1,4 @@
 import Foundation
-import OSLog
 
 nonisolated struct MetadataMatch: Sendable, Hashable {
     var tmdbID: Int?
@@ -23,8 +22,6 @@ nonisolated struct MetadataService {
         self.session = URLSession(configuration: config)
     }
 
-    private static let log = os.Logger(subsystem: "LightsOut", category: "Metadata")
-
     /// GET helper with HTTP status validation and one retry on network
     /// errors / 5xx. The public API still returns []/nil on failure (callers
     /// treat metadata as best-effort), but failures are now distinguishable
@@ -39,7 +36,9 @@ nonisolated struct MetadataService {
             do {
                 let (data, response) = try await session.data(for: req)
                 if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    Self.log.error("\(label, privacy: .public) failed with HTTP \(http.statusCode)")
+                    // Label is a fixed source name ("TMDB search" etc.),
+                    // never a URL, so no API key can leak into the log.
+                    AppLog.record(.metadata, .error, "\(label) 拉取失败 HTTP \(http.statusCode)")
                     if http.statusCode >= 500, attempt == 0 {
                         continue
                     }
@@ -50,7 +49,7 @@ nonisolated struct MetadataService {
                 if Task.isCancelled || (error as? URLError)?.code == .cancelled {
                     return nil
                 }
-                Self.log.error("\(label, privacy: .public) request failed: \(error.localizedDescription, privacy: .public)")
+                AppLog.failure(.metadata, "\(label) 拉取", error)
                 if attempt == 1 {
                     return nil
                 }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct MediaDetailSheet: View {
@@ -100,6 +101,20 @@ struct MediaDetailSheet: View {
         if ep.index < index { return true }
         return ep.index == index
             && AppStore.isFinished(positionSeconds: record.positionSeconds, durationSeconds: record.durationSeconds)
+    }
+
+    /// Watched fraction for the episode cell progress bar: finished or
+    /// earlier episodes are full, the current one shows real progress,
+    /// untouched episodes have no bar.
+    private func episodeProgress(_ ep: MediaEpisode) -> Double? {
+        guard let record = historyRecord, let index = savedEpisodeIndex else { return nil }
+        if ep.index < index { return 1 }
+        guard ep.index == index else { return nil }
+        if AppStore.isFinished(positionSeconds: record.positionSeconds, durationSeconds: record.durationSeconds) {
+            return 1
+        }
+        let fraction = record.progress
+        return fraction > 0.01 ? min(max(fraction, 0), 1) : nil
     }
 
     private static func formatResumeTime(_ seconds: Double) -> String {
@@ -438,7 +453,54 @@ struct MediaDetailSheet: View {
             }
             .buttonStyle(.plain)
             .disabled(isScraping)
+
+            Button {
+                copyShareInfo()
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .glassEffect(.regular.tint(Color.black.opacity(0.24)).interactive(), in: .circle)
+            }
+            .buttonStyle(.plain)
+            .help("复制分享信息（片名、评分、简介）")
+            .accessibilityLabel("复制分享信息")
         }
+    }
+
+    /// Text share card: title, year, rating, genres, overview and the
+    /// active line's share link/passcode when there is one. (A rendered
+    /// image card would need an offscreen render pass; text pastes
+    /// cleanly into WeChat/notes, which is where sharing happens.)
+    private func copyShareInfo() {
+        var lines: [String] = []
+        var headline = "《\(item.title)》"
+        if let year = item.year { headline += " (\(year))" }
+        lines.append(headline)
+        var meta: [String] = [item.kind.label]
+        if let rating = item.rating, rating > 0 {
+            meta.append(String(format: "评分 %.1f", rating))
+        }
+        if !item.genres.isEmpty {
+            meta.append(item.genres.joined(separator: " / "))
+        }
+        lines.append(meta.joined(separator: " · "))
+        let overview = item.overview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !overview.isEmpty {
+            lines.append(overview)
+        }
+        if let line = activeLine, let shareURL = line.shareURL, !shareURL.isEmpty {
+            var linkLine = "资源：\(shareURL)"
+            if let passcode = line.passcode, !passcode.isEmpty {
+                linkLine += "（提取码 \(passcode)）"
+            }
+            lines.append(linkLine)
+        }
+        lines.append("— 由「关灯」分享")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        store.showToast("已复制分享信息")
     }
 
     private var overviewCard: some View {
@@ -500,7 +562,9 @@ struct MediaDetailSheet: View {
                                 // its result can't auto-play or overwrite this line's state.
                                 parseGeneration += 1
                                 isParsingLine = false
-                                selectedLineID = line.id
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    selectedLineID = line.id
+                                }
                                 statusError = nil
                                 if parsedEpisodesByLine[line.id] == nil && line.episodes.isEmpty && line.shareURL != nil {
                                     Task { await parseSelectedLine(autoPlayFirst: false) }
@@ -558,6 +622,7 @@ struct MediaDetailSheet: View {
                         .foregroundStyle(.white.opacity(0.65))
                 }
 
+                ScrollViewReader { scrollProxy in
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 260), spacing: 10)], spacing: 10) {
                     ForEach(activeEpisodes) { ep in
                         Button {
@@ -606,6 +671,21 @@ struct MediaDetailSheet: View {
                                         lineWidth: isCurrent ? 1.2 : 0.6
                                     )
                             )
+                            .overlay(alignment: .bottom) {
+                                if let progress = episodeProgress(ep) {
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            Capsule().fill(Color.white.opacity(0.16))
+                                            Capsule()
+                                                .fill(LightsOutTheme.accentGradient())
+                                                .frame(width: max(4, geo.size.width * progress))
+                                        }
+                                    }
+                                    .frame(height: 3)
+                                    .padding(.horizontal, 12)
+                                    .padding(.bottom, 5)
+                                }
+                            }
                         }
                         .accessibilityLabel(isCurrentEpisode(ep) ? "\(ep.title)，上次看到" : ep.title)
                         .buttonStyle(.plain)
@@ -613,7 +693,22 @@ struct MediaDetailSheet: View {
                         // that race to set the active playback session.
                         .disabled(isStartingPlay || isParsingLine)
                         .opacity(isStartingPlay || isParsingLine ? 0.55 : 1)
+                        .id(ep.id)
                     }
+                }
+                // Crossfade the whole grid when the line changes.
+                .id(activeLine?.id ?? "no-line")
+                .transition(.opacity)
+                .onAppear {
+                    scrollToCurrentEpisode(scrollProxy, animated: false)
+                }
+                .onChange(of: selectedLineID) { _, _ in
+                    scrollToCurrentEpisode(scrollProxy, animated: true)
+                }
+                .onChange(of: activeEpisodes.count) { _, _ in
+                    // Episodes may arrive after an async parse.
+                    scrollToCurrentEpisode(scrollProxy, animated: false)
+                }
                 }
             }
         } else if let line = activeLine, let shareURL = line.shareURL, !isParsingLine {
@@ -638,6 +733,29 @@ struct MediaDetailSheet: View {
                     .foregroundStyle(LightsOutTheme.accentBright)
                 }
                 .buttonStyle(.plain)
+            }
+        }
+    }
+
+    /// Bring the last-watched episode into view inside the card scroll
+    /// view. Delayed a beat so the grid has laid out (and, on first
+    /// open, the card height animation has settled).
+    private func scrollToCurrentEpisode(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let ep = matchedEpisode(in: activeEpisodes) else { return }
+        // Already near the top of the grid: don't yank the card scroll
+        // away from the header just to centre episode 1-2.
+        if let position = activeEpisodes.firstIndex(where: { $0.id == ep.id }), position < 6 {
+            return
+        }
+        let targetID = ep.id
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            if animated {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo(targetID, anchor: .center)
+                }
+            } else {
+                proxy.scrollTo(targetID, anchor: .center)
             }
         }
     }

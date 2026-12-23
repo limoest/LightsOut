@@ -179,6 +179,9 @@ struct EndpointEditorSheet: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .help("填入\(preset.title)预设")
+                            .accessibilityLabel("填入\(preset.title)预设")
+                            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
 
                             if let url = URL(string: preset.applyURL) {
                                 Link(destination: url) {
@@ -243,6 +246,8 @@ struct EndpointEditorSheet: View {
                         }
                     }
                     .buttonStyle(.bordered)
+                    .help("从剪贴板粘贴接口地址")
+                    .accessibilityLabel("粘贴接口地址")
                 }
 
                 if showInsecureHTTPWarning {
@@ -296,7 +301,7 @@ struct EndpointEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: max(320, min(480, ((NSApp.keyWindow ?? NSApp.mainWindow)?.frame.width ?? 1024) - 64)))
         .onAppear {
             if let existing {
                 name = existing.name

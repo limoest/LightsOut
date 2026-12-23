@@ -508,6 +508,7 @@ nonisolated struct ICloudSyncService: Sendable {
         }
 
         if let coordinatorError {
+            AppLog.failure(.sync, "iCloud 备份读取", coordinatorError)
             throw ICloudSyncError.writeFailed(coordinatorError.localizedDescription)
         }
         if let readError {
@@ -519,6 +520,7 @@ nonisolated struct ICloudSyncService: Sendable {
         }
         guard let readData,
               let envelope = try? JSONDecoder().decode(ICloudSyncEnvelope.self, from: readData) else {
+            AppLog.record(.sync, .error, "iCloud 备份解码失败，已停止覆盖云端备份")
             throw ICloudSyncError.decodeFailed
         }
         return envelope
@@ -529,6 +531,7 @@ nonisolated struct ICloudSyncService: Sendable {
         do {
             encoded = try JSONEncoder().encode(envelope)
         } catch {
+            AppLog.failure(.sync, "iCloud 同步数据编码", error)
             throw ICloudSyncError.writeFailed(error.localizedDescription)
         }
 
@@ -547,9 +550,11 @@ nonisolated struct ICloudSyncService: Sendable {
         }
 
         if let coordinatorError {
+            AppLog.failure(.sync, "iCloud 同步文件写入", coordinatorError)
             throw ICloudSyncError.writeFailed(coordinatorError.localizedDescription)
         }
         if let writeError {
+            AppLog.failure(.sync, "iCloud 同步文件写入", writeError)
             throw ICloudSyncError.writeFailed(writeError.localizedDescription)
         }
     }

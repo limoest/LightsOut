@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WebKit
 
@@ -10,6 +11,14 @@ struct DriveLoginSheet: View {
     @State private var statusMessage: String = "请在下方页面登录账号，完成后点击右上角「保存登录态」。"
     @State private var isSaving: Bool = false
 
+    /// 相对主窗口尺寸：大窗口 900×640，小窗口留 64 边距不溢出。
+    private var sheetSize: CGSize {
+        let window = NSApp.keyWindow ?? NSApp.mainWindow
+        let w = window?.frame.width ?? 1024
+        let h = window?.frame.height ?? 800
+        return CGSize(width: max(320, min(900, w - 64)), height: max(320, min(640, h - 64)))
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
@@ -19,7 +28,8 @@ struct DriveLoginSheet: View {
                     Text(statusMessage)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .help(statusMessage)
                 }
 
                 Spacer()
@@ -47,7 +57,7 @@ struct DriveLoginSheet: View {
             DriveWebViewContainer(webView: webView)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 900, height: 640)
+        .frame(width: sheetSize.width, height: sheetSize.height)
         .onAppear {
             Task { await prepareAndLoadLoginPage() }
         }

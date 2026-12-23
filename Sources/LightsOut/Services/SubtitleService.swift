@@ -88,6 +88,7 @@ nonisolated struct SubtitleService {
             let items = try await searchOpenSubtitles(query: query, baseURL: config.openSubtitlesBaseURL, apiKey: apiKey, language: config.preferredLanguage)
             return (items, [])
         } catch {
+            AppLog.failure(.subtitle, "OpenSubtitles 字幕搜索", error)
             return ([], ["OpenSubtitles：\(error.localizedDescription)"])
         }
     }
@@ -102,6 +103,7 @@ nonisolated struct SubtitleService {
             let items = try await searchAssrt(query: query, baseURL: config.assrtBaseURL, token: apiKey)
             return (items, [])
         } catch {
+            AppLog.failure(.subtitle, "射手网字幕搜索", error)
             return ([], ["射手网：\(error.localizedDescription)"])
         }
     }
@@ -202,6 +204,7 @@ nonisolated struct SubtitleService {
             )
         }
 
+        AppLog.record(.subtitle, .error, "字幕下载失败：\(result.sourceName) 未返回可用字幕文件")
         throw URLError(.resourceUnavailable)
     }
 
