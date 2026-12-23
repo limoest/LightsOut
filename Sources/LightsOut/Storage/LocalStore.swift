@@ -1,0 +1,688 @@
+import Foundation
+import Observation
+
+@MainActor
+@Observable
+final class AppStore {
+    var selectedTab: AppTab = .home
+    var isSearchPresented: Bool = false
+    var selectedMediaDetail: MediaItem?
+    var activePlayback: PlaybackSession?
+    var isQuarkLoginPresented: Bool = false
+    var driveLoginProvider: CloudDriveProvider?
+    var isDoubanLoginPresented: Bool = false
+    var isOnboardingPresented: Bool = false
+    var onboardingIsUpdateMode: Bool = false
+    var isSyncingDouban: Bool = false
+    var isSyncingICloud: Bool = false
+    var isCheckingUpdate: Bool = false
+    var availableUpdate: GitHubReleaseInfo?
+    var toastMessage: ToastItem?
+
+    var settings: AppSettings {
+        didSet { scheduleSave() }
+    }
+    var favorites: [MediaItem] {
+        didSet { scheduleSave() }
+    }
+    var watchHistory: [WatchRecord] {
+        didSet { scheduleSave() }
+    }
+    var doubanEntries: [DoubanEntry] {
+        didSet { scheduleSave() }
+    }
+    var doubanProfile: DoubanAccountProfile? {
+        didSet { scheduleSave() }
+    }
+    var quarkProfile: QuarkAccountProfile? {
+        didSet { scheduleSave() }
+    }
+    var tempFileIDs: [String] {
+        didSet { scheduleSave() }
+    }
+
+    // Secrets cached in memory, persisted solely in local user-only secrets.json (0600)
+    var hasQuarkCookie: Bool = false
+    var hasDoubanCookie: Bool = false
+    var tmdbAPIKey: String = ""
+    var danmakuAppID: String = ""
+    var danmakuAppSecret: String = ""
+    var openSubtitlesAPIKey: String = ""
+    var assrtAPIKey: String = ""
+
+    // Dynamic home showcase items (populated from TMDB when configured, or clean demo cards)
+    var homeBackdropItems: [MediaItem] = []
+    var isRefreshingHome: Bool = false
+    var doubanHotMovies: [MediaItem] = []
+    var doubanHotTV: [MediaItem] = []
+    var isRefreshingDoubanHot: Bool = false
+
+    // Shared quick search query handoff
+    var pendingSearchQuery: String = ""
+
+    private let fileURL: URL
+    private var saveTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+
+    init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("LightsOut", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.fileURL = dir.appendingPathComponent("state.json")
+
+        let loaded: PersistedState
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode(PersistedState.self, from: data) {
+            loaded = decoded
+        } else {
+            loaded = PersistedState()
+        }
+
+        self.settings = loaded.settings
+        self.favorites = loaded.favorites
+        self.watchHistory = loaded.watchHistory
+        self.doubanEntries = loaded.doubanEntries
+        self.doubanProfile = loaded.doubanProfile
+        self.quarkProfile = loaded.quarkProfile
+        self.tempFileIDs = loaded.tempFileIDs
+
+        reloadSecretsFromKeychain()
+        seedEditableEndpointsIfNeeded()
+
+        let currentVersion = AppVersionInfo.currentVersion
+        if settings.lastSeenVersion != currentVersion {
+            onboardingIsUpdateMode = (settings.lastSeenVersion != nil)
+            isOnboardingPresented = true
+        }
+
+        if settings.iCloudSync.isEnabled {
+            Task { [weak self] in
+                await self?.syncWithICloud(silent: true)
+            }
+        }
+    }
+
+    func markOnboardingSeen() {
+        settings.lastSeenVersion = AppVersionInfo.currentVersion
+        isOnboardingPresented = false
+    }
+
+    func openOnboardingGuide(isUpdate: Bool = false) {
+        onboardingIsUpdateMode = isUpdate
+        isOnboardingPresented = true
+    }
+
+    func checkForUpdates(silent: Bool = false) async {
+        guard !isCheckingUpdate else { return }
+        isCheckingUpdate = true
+        defer { isCheckingUpdate = false }
+        let outcome = await UpdateChecker().checkLatest()
+        switch outcome {
+        case let .updateAvailable(release):
+            availableUpdate = release
+        case let .upToDate(current):
+            if !silent {
+                showToast("已是最新版本 v\(current)")
+            }
+        case .noReleasePublished:
+            if !silent {
+                showToast("GitHub 仓库尚未发布正式版本")
+            }
+        case let .failed(msg):
+            if !silent {
+                showToast("检查更新失败：\(msg)", isError: true)
+            }
+        }
+    }
+
+    func reloadSecretsFromKeychain() {
+        hasQuarkCookie = !(KeychainStore.load(.quarkCookie) ?? "").isEmpty
+        hasDoubanCookie = !(KeychainStore.load(.doubanCookie) ?? "").isEmpty
+        tmdbAPIKey = KeychainStore.load(.tmdbAPIKey) ?? ""
+        danmakuAppID = KeychainStore.load(.danmakuAppID) ?? ""
+        danmakuAppSecret = KeychainStore.load(.danmakuAppSecret) ?? ""
+        openSubtitlesAPIKey = KeychainStore.load(.openSubtitlesAPIKey) ?? ""
+        assrtAPIKey = KeychainStore.load(.assrtAPIKey) ?? ""
+    }
+
+    func saveDoubanCookie(_ cookie: String) {
+        let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        KeychainStore.save(trimmed, for: .doubanCookie)
+        hasDoubanCookie = !trimmed.isEmpty
+    }
+
+    var doubanCookie: String? {
+        KeychainStore.load(.doubanCookie)
+    }
+
+    func clearDoubanSession() {
+        KeychainStore.delete(.doubanCookie)
+        hasDoubanCookie = false
+        doubanProfile = nil
+        showToast("已退出豆瓣登录")
+    }
+
+    func syncDoubanAll() async {
+        guard !isSyncingDouban else { return }
+        isSyncingDouban = true
+        defer { isSyncingDouban = false }
+        let service = DoubanService()
+        do {
+            let outcome = try await service.fetchAllInterests(
+                userID: settings.doubanUserID.isEmpty ? nil : settings.doubanUserID,
+                cookie: doubanCookie
+            )
+            doubanEntries = outcome.entries
+            doubanProfile = outcome.profile
+            if settings.doubanUserID.isEmpty {
+                settings.doubanUserID = outcome.profile.userID
+            }
+            showToast("已同步豆瓣影视：想看 \(outcome.profile.wishCount) · 在看 \(outcome.profile.watchingCount) · 看过 \(outcome.profile.watchedCount)")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    func saveQuarkCookie(_ cookie: String) {
+        KeychainStore.save(cookie, for: .quarkCookie)
+        hasQuarkCookie = !cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func hasCookie(for provider: CloudDriveProvider) -> Bool {
+        if provider == .quark { return hasQuarkCookie }
+        return !(KeychainStore.loadRaw(forKey: "drive_cookie_\(provider.rawValue)") ?? "").isEmpty
+    }
+
+    func saveDriveCookie(_ cookie: String, for provider: CloudDriveProvider) {
+        if provider == .quark {
+            saveQuarkCookie(cookie)
+        } else {
+            KeychainStore.saveRaw(cookie.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "drive_cookie_\(provider.rawValue)")
+        }
+    }
+
+    func clearDriveSession(for provider: CloudDriveProvider) {
+        if provider == .quark {
+            clearQuarkSession()
+        } else {
+            KeychainStore.saveRaw("", forKey: "drive_cookie_\(provider.rawValue)")
+            showToast("已退出\(provider.fullName)登录")
+        }
+    }
+
+    func clearQuarkSession() {
+        KeychainStore.delete(.quarkCookie)
+        hasQuarkCookie = false
+        quarkProfile = nil
+        showToast("已退出网盘登录")
+    }
+
+    func saveTMDBKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        KeychainStore.save(trimmed, for: .tmdbAPIKey)
+        tmdbAPIKey = trimmed
+    }
+
+    func saveDanmakuCredentials(appID: String, appSecret: String) {
+        let id = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = appSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        KeychainStore.save(id, for: .danmakuAppID)
+        KeychainStore.save(secret, for: .danmakuAppSecret)
+        danmakuAppID = id
+        danmakuAppSecret = secret
+    }
+
+    func saveSubtitleKeys(openSubtitles: String, assrt: String) {
+        let osKey = openSubtitles.trimmingCharacters(in: .whitespacesAndNewlines)
+        let assrtKey = assrt.trimmingCharacters(in: .whitespacesAndNewlines)
+        KeychainStore.save(osKey, for: .openSubtitlesAPIKey)
+        KeychainStore.save(assrtKey, for: .assrtAPIKey)
+        openSubtitlesAPIKey = osKey
+        assrtAPIKey = assrtKey
+    }
+
+    func endpointSecret(for id: UUID, field: String = "key") -> String {
+        KeychainStore.loadRaw(forKey: "ep_\(id.uuidString)_\(field)") ?? ""
+    }
+
+    func saveEndpointSecret(_ value: String, for id: UUID, field: String = "key") {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        KeychainStore.saveRaw(trimmed, forKey: "ep_\(id.uuidString)_\(field)")
+    }
+
+    func deleteEndpointSecrets(for id: UUID) {
+        KeychainStore.saveRaw("", forKey: "ep_\(id.uuidString)_key")
+        KeychainStore.saveRaw("", forKey: "ep_\(id.uuidString)_appID")
+        KeychainStore.saveRaw("", forKey: "ep_\(id.uuidString)_appSecret")
+    }
+
+    /// Resolves active TMDB-compatible credentials from editable endpoint list (with legacy fallback).
+    func activeMetadataCredential() -> (apiKey: String, proxyURL: String) {
+        if let active = settings.metadataEndpoints.first(where: \.isEnabled) {
+            let key = endpointSecret(for: active.id, field: "key")
+            return (key.isEmpty ? tmdbAPIKey : key, active.baseURL)
+        }
+        return (tmdbAPIKey, settings.metadataProxyURL)
+    }
+
+    /// Resolves active danmaku server & optional credentials from editable endpoint list.
+    func activeDanmakuCredential() -> (serverURL: String, appID: String, appSecret: String)? {
+        if let active = settings.danmaku.endpoints.first(where: \.isEnabled) {
+            let url = active.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !url.isEmpty {
+                return (
+                    url,
+                    endpointSecret(for: active.id, field: "appID"),
+                    endpointSecret(for: active.id, field: "appSecret")
+                )
+            }
+        }
+        let legacyURL = settings.danmaku.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !legacyURL.isEmpty && legacyURL != "https://api.dandanplay.net" {
+            return (legacyURL, danmakuAppID, danmakuAppSecret)
+        }
+        if !legacyURL.isEmpty && !danmakuAppID.isEmpty && !danmakuAppSecret.isEmpty {
+            return (legacyURL, danmakuAppID, danmakuAppSecret)
+        }
+        return nil
+    }
+
+    /// Resolves active subtitle endpoint credentials from editable list (with legacy fallback).
+    func activeSubtitleCredentials() -> (config: SubtitleConfig, openSubtitlesKey: String, assrtKey: String) {
+        var resolvedConfig = settings.subtitle
+        var osKey = openSubtitlesAPIKey
+        var assrtKey = assrtAPIKey
+        let enabled = settings.subtitle.endpoints.filter(\.isEnabled)
+        if !settings.subtitle.endpoints.isEmpty {
+            osKey = ""
+            assrtKey = ""
+            for ep in enabled {
+                let secret = endpointSecret(for: ep.id, field: "key")
+                if ep.kind == "assrt" {
+                    resolvedConfig.assrtBaseURL = ep.baseURL
+                    assrtKey = secret
+                } else {
+                    resolvedConfig.openSubtitlesBaseURL = ep.baseURL
+                    osKey = secret
+                }
+            }
+        }
+        return (resolvedConfig, osKey, assrtKey)
+    }
+
+    private func seedEditableEndpointsIfNeeded() {
+        // Migrate existing TMDB config once so nothing the user entered is lost
+        if settings.metadataEndpoints.isEmpty && !tmdbAPIKey.isEmpty {
+            let ep = CustomEndpointConfig(
+                name: "TMDB 接口",
+                baseURL: settings.metadataProxyURL.isEmpty ? "https://api.themoviedb.org/3" : settings.metadataProxyURL,
+                kind: "tmdb",
+                isEnabled: settings.metadataMode == .tmdb
+            )
+            saveEndpointSecret(tmdbAPIKey, for: ep.id, field: "key")
+            settings.metadataEndpoints.append(ep)
+        }
+        // Migrate existing subtitle keys once if present
+        if settings.subtitle.endpoints.isEmpty {
+            if !openSubtitlesAPIKey.isEmpty {
+                let ep = CustomEndpointConfig(name: "OpenSubtitles", baseURL: settings.subtitle.openSubtitlesBaseURL, kind: "opensubtitles")
+                saveEndpointSecret(openSubtitlesAPIKey, for: ep.id, field: "key")
+                settings.subtitle.endpoints.append(ep)
+            }
+            if !assrtAPIKey.isEmpty {
+                let ep = CustomEndpointConfig(name: "射手网", baseURL: settings.subtitle.assrtBaseURL, kind: "assrt")
+                saveEndpointSecret(assrtAPIKey, for: ep.id, field: "key")
+                settings.subtitle.endpoints.append(ep)
+            }
+        }
+        // Clear old unconfigured hardcoded default danmaku URL so users never hit confusing auth failures
+        if settings.danmaku.endpoints.isEmpty
+            && settings.danmaku.serverURL == "https://api.dandanplay.net"
+            && danmakuAppID.isEmpty {
+            settings.danmaku.serverURL = ""
+        }
+    }
+
+    var quarkCookie: String? {
+        KeychainStore.load(.quarkCookie)
+    }
+
+    // MARK: - Favorites & History
+
+    func isFavorite(_ item: MediaItem) -> Bool {
+        favorites.contains { $0.id == item.id }
+    }
+
+    func toggleFavorite(_ item: MediaItem) {
+        if let idx = favorites.firstIndex(where: { $0.id == item.id }) {
+            favorites.remove(at: idx)
+            showToast("已取消收藏")
+        } else {
+            favorites.insert(item, at: 0)
+            showToast("已加入追剧")
+        }
+    }
+
+    func recordProgress(
+        item: MediaItem,
+        sourceLineID: String?,
+        episode: MediaEpisode?,
+        positionSeconds: Double,
+        durationSeconds: Double
+    ) {
+        let record = WatchRecord(
+            id: item.id,
+            item: item,
+            episodeID: episode?.id,
+            episodeTitle: episode?.title,
+            sourceLineID: sourceLineID,
+            positionSeconds: positionSeconds,
+            durationSeconds: durationSeconds,
+            lastWatchedAt: Date()
+        )
+        watchHistory.removeAll { $0.id == item.id }
+        watchHistory.insert(record, at: 0)
+        if watchHistory.count > 100 {
+            watchHistory.removeLast(watchHistory.count - 100)
+        }
+    }
+
+    func resumePosition(for itemID: String, episodeID: String?) -> Double {
+        guard let record = watchHistory.first(where: { $0.id == itemID }) else { return 0 }
+        if let episodeID, let savedEp = record.episodeID, savedEp != episodeID {
+            return 0
+        }
+        return record.positionSeconds > 5 ? record.positionSeconds : 0
+    }
+
+    func removeHistory(id: String) {
+        watchHistory.removeAll { $0.id == id }
+    }
+
+    func clearHistory() {
+        watchHistory.removeAll()
+        showToast("已清空观看历史")
+    }
+
+    func addRecentSearch(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        settings.recentSearches.removeAll { $0 == trimmed }
+        settings.recentSearches.insert(trimmed, at: 0)
+        if settings.recentSearches.count > 12 {
+            settings.recentSearches.removeLast(settings.recentSearches.count - 12)
+        }
+    }
+
+    func showToast(_ message: String, isError: Bool = false) {
+        toastTask?.cancel()
+        toastMessage = ToastItem(message: message, isError: isError)
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.6))
+            guard !Task.isCancelled else { return }
+            self?.toastMessage = nil
+        }
+    }
+
+    func trackTempFileIDs(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        var set = Set(tempFileIDs)
+        for id in ids { set.insert(id) }
+        tempFileIDs = Array(set)
+    }
+
+    // MARK: - Persistence
+
+    private func scheduleSave() {
+        saveTask?.cancel()
+        let snapshot = PersistedState(
+            settings: settings,
+            favorites: favorites,
+            watchHistory: watchHistory,
+            doubanEntries: doubanEntries,
+            doubanProfile: doubanProfile,
+            quarkProfile: quarkProfile,
+            tempFileIDs: tempFileIDs
+        )
+        let targetURL = fileURL
+        saveTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: targetURL, options: .atomic)
+            }
+        }
+    }
+
+    func syncWithICloud(silent: Bool = false) async {
+        guard !isSyncingICloud else { return }
+        isSyncingICloud = true
+        defer { isSyncingICloud = false }
+
+        let localSnapshot = PersistedState(
+            settings: settings,
+            favorites: favorites,
+            watchHistory: watchHistory,
+            doubanEntries: doubanEntries,
+            doubanProfile: doubanProfile,
+            quarkProfile: quarkProfile,
+            tempFileIDs: tempFileIDs
+        )
+        let localSecrets = settings.iCloudSync.includeSecrets ? KeychainStore.exportAll() : [:]
+        let service = ICloudSyncService()
+
+        do {
+            let outcome = try service.sync(
+                localState: localSnapshot,
+                localSecrets: localSecrets,
+                config: settings.iCloudSync
+            )
+            let prevAuto = settings.iCloudSync
+            settings = outcome.mergedState.settings
+            settings.iCloudSync.isEnabled = prevAuto.isEnabled
+            settings.iCloudSync.includeSecrets = prevAuto.includeSecrets
+            settings.iCloudSync.customFolderPath = prevAuto.customFolderPath
+            settings.iCloudSync.lastSyncedAt = outcome.syncedAt
+            settings.iCloudSync.lastStatus = "同步成功"
+            favorites = outcome.mergedState.favorites
+            watchHistory = outcome.mergedState.watchHistory
+            doubanEntries = outcome.mergedState.doubanEntries
+            doubanProfile = outcome.mergedState.doubanProfile
+            if let mergedQuark = outcome.mergedState.quarkProfile {
+                quarkProfile = mergedQuark
+            }
+
+            if let mergedSecrets = outcome.mergedSecrets, settings.iCloudSync.includeSecrets {
+                KeychainStore.importAll(mergedSecrets)
+                reloadSecretsFromKeychain()
+        seedEditableEndpointsIfNeeded()
+            }
+            if !silent {
+                showToast("iCloud 数据同步完成")
+            }
+        } catch {
+            settings.iCloudSync.lastStatus = "失败"
+            if !silent {
+                showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func pushToICloud() async {
+        guard !isSyncingICloud else { return }
+        isSyncingICloud = true
+        defer { isSyncingICloud = false }
+
+        let localSnapshot = PersistedState(
+            settings: settings,
+            favorites: favorites,
+            watchHistory: watchHistory,
+            doubanEntries: doubanEntries,
+            doubanProfile: doubanProfile,
+            quarkProfile: quarkProfile,
+            tempFileIDs: tempFileIDs
+        )
+        let localSecrets = settings.iCloudSync.includeSecrets ? KeychainStore.exportAll() : [:]
+        let service = ICloudSyncService()
+
+        do {
+            let outcome = try service.push(
+                localState: localSnapshot,
+                localSecrets: localSecrets,
+                config: settings.iCloudSync
+            )
+            settings.iCloudSync.lastSyncedAt = outcome.syncedAt
+            settings.iCloudSync.lastStatus = "已同步到 iCloud"
+            showToast("已同步到 iCloud 云盘")
+        } catch {
+            settings.iCloudSync.lastStatus = "失败"
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    func restoreFromICloud() async {
+        guard !isSyncingICloud else { return }
+        isSyncingICloud = true
+        defer { isSyncingICloud = false }
+
+        let service = ICloudSyncService()
+        do {
+            let outcome = try service.pull(config: settings.iCloudSync)
+            let prevICloud = settings.iCloudSync
+            settings = outcome.remoteState.settings
+            settings.iCloudSync.isEnabled = prevICloud.isEnabled
+            settings.iCloudSync.includeSecrets = prevICloud.includeSecrets
+            settings.iCloudSync.customFolderPath = prevICloud.customFolderPath
+            settings.iCloudSync.lastSyncedAt = Date()
+            settings.iCloudSync.lastStatus = "已从 iCloud 恢复"
+            favorites = outcome.remoteState.favorites
+            watchHistory = outcome.remoteState.watchHistory
+            doubanEntries = outcome.remoteState.doubanEntries
+            doubanProfile = outcome.remoteState.doubanProfile
+            if let remoteQuark = outcome.remoteState.quarkProfile {
+                quarkProfile = remoteQuark
+            }
+            if let remoteSecrets = outcome.remoteSecrets, settings.iCloudSync.includeSecrets {
+                KeychainStore.importAll(remoteSecrets)
+                reloadSecretsFromKeychain()
+        seedEditableEndpointsIfNeeded()
+            }
+            showToast("已从 iCloud 恢复数据（\(outcome.updatedAt.formatted(date: .abbreviated, time: .shortened))）")
+        } catch {
+            settings.iCloudSync.lastStatus = "恢复失败"
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    func flushSaveImmediately() {
+        saveTask?.cancel()
+        let snapshot = PersistedState(
+            settings: settings,
+            favorites: favorites,
+            watchHistory: watchHistory,
+            doubanEntries: doubanEntries,
+            doubanProfile: doubanProfile,
+            quarkProfile: quarkProfile,
+            tempFileIDs: tempFileIDs
+        )
+        if let data = try? JSONEncoder().encode(snapshot) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    // MARK: - Showcase Demo Cards (procedural, copyright-safe, toggleable)
+
+    static let demoShowcase: [MediaItem] = [
+        MediaItem(
+            id: "demo-night-express",
+            title: "深夜列车",
+            subtitle: "NIGHT EXPRESS · 示例海报",
+            year: 2026,
+            kind: .movie,
+            rating: 8.9,
+            overview: "这是一个内置的视觉示例卡片，用于预览深色沉浸大图海报墙与悬浮液态玻璃底栏效果。前往「我的」添加你的搜索源或登录网盘，即可展示真实片单；也可以在设置里一键隐藏示例。",
+            genres: ["科幻", "悬疑"],
+            qualityTags: ["4K", "杜比", "HDR"],
+            sourceLines: [],
+            isDemo: true,
+            paletteSeed: PaletteSeed(primaryHex: "#172554", secondaryHex: "#060B18", accentHex: "#F59E0B")
+        ),
+        MediaItem(
+            id: "demo-glass-harbor",
+            title: "琉璃港",
+            subtitle: "GLASS HARBOR · 示例海报",
+            year: 2025,
+            kind: .series,
+            rating: 8.4,
+            overview: "潮汐退去后的北方港口，一座通体玻璃的老灯塔每逢午夜亮起暖光。点击中间「搜索」按钮，可立即粘贴分享链接或并发搜索你配置的源。",
+            genres: ["剧情", "奇幻"],
+            qualityTags: ["4K", "原画"],
+            sourceLines: [],
+            isDemo: true,
+            paletteSeed: PaletteSeed(primaryHex: "#0F3D4C", secondaryHex: "#05141A", accentHex: "#38BDF8")
+        ),
+        MediaItem(
+            id: "demo-quiet-orbit",
+            title: "静默轨道",
+            subtitle: "QUIET ORBIT · 示例海报",
+            year: 2026,
+            kind: .movie,
+            rating: 9.1,
+            overview: "支持免配置自动刮削与可选 TMDB 超清大图模式。在「我的」中填入你的免费 TMDB Key，首页会自动替换为实时电影与剧集海报墙。",
+            genres: ["太空", "冒险"],
+            qualityTags: ["4K", "HDR", "高码"],
+            sourceLines: [],
+            isDemo: true,
+            paletteSeed: PaletteSeed(primaryHex: "#2E1065", secondaryHex: "#0B0619", accentHex: "#E879F9")
+        ),
+        MediaItem(
+            id: "demo-rain-arcade",
+            title: "雨季电玩城",
+            subtitle: "RAINY ARCADE · 示例海报",
+            year: 2025,
+            kind: .anime,
+            rating: 8.7,
+            overview: "内置兼容弹弹play v2 规范的弹幕搜索与 60fps 流畅渲染引擎，支持透明度、字号、区域、速度与时间偏移微调。",
+            genres: ["动画", "青春"],
+            qualityTags: ["1080P", "全集"],
+            sourceLines: [],
+            isDemo: true,
+            paletteSeed: PaletteSeed(primaryHex: "#3F1D2E", secondaryHex: "#12070E", accentHex: "#FB7185")
+        ),
+        MediaItem(
+            id: "demo-canyon-echo",
+            title: "峡谷回声",
+            subtitle: "CANYON ECHO · 示例海报",
+            year: 2024,
+            kind: .documentary,
+            rating: 9.0,
+            overview: "内置字幕解析器支持本地拖入 .srt / .ass / .vtt 文件，并预留 OpenSubtitles 与射手网在线字幕接口槽位。",
+            genres: ["纪录片", "自然"],
+            qualityTags: ["4K", "杜比"],
+            sourceLines: [],
+            isDemo: true,
+            paletteSeed: PaletteSeed(primaryHex: "#432215", secondaryHex: "#140905", accentHex: "#FDBA74")
+        ),
+        MediaItem(
+            id: "demo-pine-fog",
+            title: "松雾镇",
+            subtitle: "PINE FOG · 示例海报",
+            year: 2026,
+            kind: .series,
+            rating: 8.6,
+            overview: "播放遇到特殊原盘编码或复杂特效字幕时，可点击播放页右上角「用第三方打开」唤起本机已安装的播放器。",
+            genres: ["悬疑", "治愈"],
+            qualityTags: ["4K", "HDR"],
+            sourceLines: [],
+            isDemo: true,
+            paletteSeed: PaletteSeed(primaryHex: "#133528", secondaryHex: "#06140F", accentHex: "#34D399")
+        )
+    ]
+}
+
+struct ToastItem: Identifiable, Equatable, Sendable {
+    var id = UUID()
+    var message: String
+    var isError: Bool = false
+}

@@ -1,0 +1,1177 @@
+import AppKit
+import AVFoundation
+import AVKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct PlayerOverlayView: View {
+    @State var session: PlaybackSession
+    let onClose: () -> Void
+
+    @Environment(AppStore.self) private var store
+
+    @State private var player = AVPlayer()
+    @State private var timeObserver: Any?
+    @State private var statusObservation: NSKeyValueObservation?
+    @State private var currentTime: Double = 0
+    @State private var timeAnchorDate: Date = .now
+    @State private var duration: Double = 0
+    @State private var isPlaying: Bool = false
+    @State private var isBuffering: Bool = true
+    @State private var isSwitchingEpisode: Bool = false
+    @State private var playbackRate: Float = 1.0
+    @State private var volume: Float = 1.0
+    @State private var isMuted: Bool = false
+    @State private var playbackError: String?
+    @FocusState private var isPlayerFocused: Bool
+
+    @State private var controlsVisible: Bool = true
+    @State private var hideTask: Task<Void, Never>?
+    @State private var isSeeking: Bool = false
+    @State private var seekDraft: Double = 0
+    @State private var lastSaveTick: Double = 0
+
+    // Danmaku state
+    @State private var danmakuEnabled: Bool = true
+    @State private var danmakuComments: [DanmakuComment] = []
+    @State private var isDanmakuPanelOpen: Bool = false
+    @State private var danmakuQuery: String = ""
+    @State private var danmakuSearchResults: [DanmakuSearchAnime] = []
+    @State private var isSearchingDanmaku: Bool = false
+    @State private var danmakuStatusText: String?
+
+    // Subtitle state
+    @State private var activeSubtitle: SubtitleTrack?
+    @State private var isSubtitlePanelOpen: Bool = false
+    @State private var subtitleQuery: String = ""
+    @State private var subtitleResults: [SubtitleSearchResult] = []
+    @State private var isSearchingSubtitles: Bool = false
+    @State private var subtitleStatusText: String?
+
+    private let danmakuService = DanmakuService()
+    private let subtitleService = SubtitleService()
+    private let speeds: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
+
+    private var episodeList: [MediaEpisode] {
+        session.sourceLine?.episodes ?? []
+    }
+
+    private var currentEpisodeIndex: Int? {
+        guard let ep = session.episode else { return nil }
+        return episodeList.firstIndex { $0.id == ep.id }
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            // Underlying video surface (no default AVKit chrome)
+            VideoSurfaceView(player: player)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    togglePlayPause()
+                    revealControls()
+                }
+                .onTapGesture(count: 2) {
+                    toggleFullScreen()
+                }
+
+            // Danmaku overlay (smooth 60/120fps interpolated rendering)
+            DanmakuCanvasView(
+                comments: danmakuComments,
+                currentTime: currentTime,
+                timeAnchorDate: timeAnchorDate,
+                isPlaying: isPlaying,
+                playbackRate: playbackRate,
+                isEnabled: danmakuEnabled,
+                config: store.settings.danmaku
+            )
+            .ignoresSafeArea()
+
+            // Subtitle overlay
+            SubtitleOverlayView(
+                track: activeSubtitle,
+                currentTime: currentTime,
+                config: store.settings.subtitle
+            )
+            .ignoresSafeArea()
+
+            // Buffering spinner
+            if isBuffering && playbackError == nil {
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(.white)
+                    Text("正在缓冲高画质视频…")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+            }
+
+            // Playback error card
+            if let playbackError {
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 32))
+                        .foregroundStyle(LightsOutTheme.accentBright)
+                    Text("播放遇到问题")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text(playbackError)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    HStack(spacing: 12) {
+                        Button("用第三方打开") {
+                            openInExternalPlayer()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LightsOutTheme.accent)
+
+                        Button("重试") {
+                            loadCurrentResolution(startAt: currentTime)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+                    }
+                }
+                .padding(26)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .environment(\.colorScheme, .dark)
+            }
+
+            // Controls chrome
+            if controlsVisible {
+                VStack {
+                    topControlBar
+                    Spacer()
+                    bottomControlBar
+                }
+                .transition(.opacity.animation(.easeInOut(duration: 0.2)))
+            }
+        }
+        .environment(\.colorScheme, .dark)
+        .onContinuousHover { phase in
+            switch phase {
+            case .active:
+                revealControls()
+            case .ended:
+                break
+            }
+        }
+        .focusable()
+        .focused($isPlayerFocused)
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            handleDroppedFiles(providers)
+        }
+        .onKeyPress(.space) {
+            togglePlayPause()
+            return .handled
+        }
+        .onKeyPress(.leftArrow) {
+            seek(by: -10)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            seek(by: 10)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            adjustVolume(by: 0.1)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            adjustVolume(by: -0.1)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            closePlayer()
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "dD")) { _ in
+            danmakuEnabled.toggle()
+            store.showToast(danmakuEnabled ? "弹幕已开启" : "弹幕已关闭")
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "fF")) { _ in
+            toggleFullScreen()
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "[")) { _ in
+            stepSpeed(-1)
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "]")) { _ in
+            stepSpeed(1)
+            return .handled
+        }
+        .sheet(isPresented: $isDanmakuPanelOpen, onDismiss: { isPlayerFocused = true }) {
+            danmakuSheet
+        }
+        .sheet(isPresented: $isSubtitlePanelOpen, onDismiss: { isPlayerFocused = true }) {
+            subtitleSheet
+        }
+        .onAppear {
+            danmakuEnabled = store.settings.danmaku.isEnabledByDefault
+            danmakuQuery = session.item.title
+            subtitleQuery = session.item.title
+            setupTimeObserver()
+            loadCurrentResolution(startAt: session.resumeSeconds)
+            revealControls()
+            isPlayerFocused = true
+        }
+        .onDisappear {
+            teardown()
+        }
+    }
+
+    // MARK: - Top Control Bar
+
+    private var topControlBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                closePlayer()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .glassEffect(.regular.interactive(), in: .circle)
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.item.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                if let epTitle = session.episode?.title {
+                    Text(epTitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer()
+
+            // Danmaku button
+            Button {
+                isDanmakuPanelOpen = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: danmakuEnabled ? "captions.bubble.fill" : "captions.bubble")
+                    Text(danmakuComments.isEmpty ? "弹幕" : "弹幕 \(danmakuComments.count)")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(danmakuEnabled && !danmakuComments.isEmpty ? LightsOutTheme.accentBright : .white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .glassEffect(.regular.interactive(), in: .capsule)
+            }
+            .buttonStyle(.plain)
+
+            // Subtitle button
+            Button {
+                isSubtitlePanelOpen = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: activeSubtitle != nil ? "captions.bubble.fill" : "text.bubble")
+                    Text(activeSubtitle != nil ? "字幕已挂载" : "字幕")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(activeSubtitle != nil ? LightsOutTheme.accentBright : .white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .glassEffect(.regular.interactive(), in: .capsule)
+            }
+            .buttonStyle(.plain)
+
+            // Generic external player button — NO third-party brand names!
+            Button {
+                openInExternalPlayer()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.right.square")
+                    Text("用第三方打开")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .glassEffect(.regular.interactive(), in: .capsule)
+            }
+            .buttonStyle(.plain)
+            .help("使用本机已安装的其他播放器打开当前视频")
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, 20)
+        .padding(.bottom, 16)
+        .background(
+            LinearGradient(colors: [Color.black.opacity(0.68), .clear], startPoint: .top, endPoint: .bottom)
+        )
+    }
+
+    // MARK: - Bottom Control Bar
+
+    private var bottomControlBar: some View {
+        VStack(spacing: 10) {
+            // Seek timeline
+            HStack(spacing: 12) {
+                Text(WatchRecord.formatTime(isSeeking ? seekDraft : currentTime))
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 58, alignment: .trailing)
+
+                Slider(
+                    value: Binding(
+                        get: { isSeeking ? seekDraft : currentTime },
+                        set: { newVal in
+                            isSeeking = true
+                            seekDraft = newVal
+                        }
+                    ),
+                    in: 0...max(duration, 1),
+                    onEditingChanged: { editing in
+                        if !editing {
+                            seek(to: seekDraft)
+                            isSeeking = false
+                        }
+                    }
+                )
+                .tint(LightsOutTheme.accent)
+
+                Text(WatchRecord.formatTime(duration))
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .frame(width: 58, alignment: .leading)
+            }
+
+            // Main buttons row
+            HStack(spacing: 14) {
+                Button { seek(by: -10) } label: {
+                    Image(systemName: "gobackward.10")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+                .buttonStyle(.plain)
+
+                Button { togglePlayPause() } label: {
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 42, height: 42)
+                        .background(LightsOutTheme.accentGradient(), in: .circle)
+                }
+                .buttonStyle(.plain)
+
+                Button { seek(by: 10) } label: {
+                    Image(systemName: "goforward.10")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+                .buttonStyle(.plain)
+
+                if let idx = currentEpisodeIndex, idx + 1 < episodeList.count {
+                    Button {
+                        Task { await switchToEpisode(episodeList[idx + 1]) }
+                    } label: {
+                        if isSwitchingEpisode {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "forward.end.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white.opacity(0.88))
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSwitchingEpisode)
+                    .help("播放下一集：\(episodeList[idx + 1].title)")
+                }
+
+                // Volume
+                HStack(spacing: 6) {
+                    Button {
+                        isMuted.toggle()
+                        player.isMuted = isMuted
+                    } label: {
+                        Image(systemName: isMuted || volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 22)
+                    }
+                    .buttonStyle(.plain)
+                    Slider(value: Binding(
+                        get: { isMuted ? 0 : Double(volume) },
+                        set: { val in
+                            volume = Float(val)
+                            isMuted = val == 0
+                            player.volume = volume
+                            player.isMuted = isMuted
+                        }
+                    ), in: 0...1)
+                    .frame(width: 78)
+                    .tint(.white)
+                }
+
+                Spacer()
+
+                // Danmaku quick toggle
+                Button {
+                    danmakuEnabled.toggle()
+                } label: {
+                    Text(danmakuEnabled ? "弹" : "弹✕")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(danmakuEnabled ? LightsOutTheme.accentBright : .white.opacity(0.55))
+                        .frame(width: 30, height: 26)
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("开关弹幕 (D)")
+
+                // Resolution menu
+                if !session.resolutions.isEmpty {
+                    Menu {
+                        ForEach(session.resolutions) { res in
+                            Button {
+                                session.selectedResolutionID = res.id
+                                loadCurrentResolution(startAt: currentTime)
+                            } label: {
+                                HStack {
+                                    Text(res.label)
+                                    if res.id == session.currentResolution?.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(session.currentResolution?.label ?? "画质")
+                                .font(.system(size: 12, weight: .semibold))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .opacity(0.75)
+                        }
+                        .foregroundStyle(LightsOutTheme.accentBright)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.14), in: .capsule)
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                }
+
+                // Speed menu
+                Menu {
+                    ForEach(speeds, id: \.self) { sp in
+                        Button {
+                            playbackRate = sp
+                            if isPlaying { player.rate = sp }
+                        } label: {
+                            HStack {
+                                Text(sp == 1.0 ? "1.0× 正常" : String(format: "%.2g×", sp))
+                                if abs(playbackRate - sp) < 0.01 {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(String(format: "%.2g×", playbackRate))
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .opacity(0.7)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.14), in: .capsule)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize()
+
+                Button { toggleFullScreen() } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+                .buttonStyle(.plain)
+                .help("全屏 (F)")
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 14)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(.horizontal, 22)
+        .padding(.bottom, 18)
+    }
+
+    // MARK: - Danmaku Sheet
+
+    private var danmakuSheet: some View {
+        @Bindable var bindableStore = store
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("弹幕搜索与设置")
+                    .font(.system(size: 18, weight: .bold))
+                Spacer()
+                Button("完成") { isDanmakuPanelOpen = false }
+                    .buttonStyle(.borderedProminent)
+                    .tint(LightsOutTheme.accent)
+            }
+
+            HStack(spacing: 10) {
+                TextField("输入片名搜索弹幕（兼容弹弹play v2 接口）", text: $danmakuQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { Task { await searchDanmaku() } }
+                Button(isSearchingDanmaku ? "搜索中…" : "搜索") {
+                    Task { await searchDanmaku() }
+                }
+                .disabled(isSearchingDanmaku)
+                Button("导入 XML") {
+                    importLocalDanmaku()
+                }
+            }
+
+            if let danmakuStatusText {
+                Text(danmakuStatusText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+
+            if !danmakuSearchResults.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(danmakuSearchResults) { anime in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(anime.title)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                if !anime.episodes.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 6) {
+                                            ForEach(anime.episodes.prefix(24)) { ep in
+                                                Button(ep.title) {
+                                                    Task { await loadDanmaku(episodeID: ep.id, title: "\(anime.title) \(ep.title)") }
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Button("展开分集列表") {
+                                        Task { await expandAnimeEpisodes(anime) }
+                                    }
+                                    .font(.system(size: 12))
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(LightsOutTheme.accent)
+                                }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                }
+                .frame(maxHeight: 200)
+            }
+
+            Divider()
+
+            Toggle("显示弹幕", isOn: $danmakuEnabled)
+
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                GridRow {
+                    Text("不透明度").font(.system(size: 12.5))
+                    Slider(value: $bindableStore.settings.danmaku.opacity, in: 0.2...1.0)
+                    Text("\(Int(store.settings.danmaku.opacity * 100))%").font(.system(size: 12, design: .monospaced))
+                }
+                GridRow {
+                    Text("字号").font(.system(size: 12.5))
+                    Slider(value: $bindableStore.settings.danmaku.fontSize, in: 14...32)
+                    Text("\(Int(store.settings.danmaku.fontSize))").font(.system(size: 12, design: .monospaced))
+                }
+                GridRow {
+                    Text("显示区域").font(.system(size: 12.5))
+                    Slider(value: $bindableStore.settings.danmaku.displayAreaRatio, in: 0.25...1.0)
+                    Text("\(Int(store.settings.danmaku.displayAreaRatio * 100))%").font(.system(size: 12, design: .monospaced))
+                }
+                GridRow {
+                    Text("时间偏移").font(.system(size: 12.5))
+                    Slider(value: $bindableStore.settings.danmaku.offsetSeconds, in: -30...30)
+                    Text(String(format: "%+.1fs", store.settings.danmaku.offsetSeconds)).font(.system(size: 12, design: .monospaced))
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 560)
+    }
+
+    // MARK: - Subtitle Sheet
+
+    private var subtitleSheet: some View {
+        @Bindable var bindableStore = store
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("字幕搜索与加载")
+                    .font(.system(size: 18, weight: .bold))
+                Spacer()
+                if activeSubtitle != nil {
+                    Button("移除当前字幕") { activeSubtitle = nil }
+                        .foregroundStyle(.red)
+                }
+                Button("完成") { isSubtitlePanelOpen = false }
+                    .buttonStyle(.borderedProminent)
+                    .tint(LightsOutTheme.accent)
+            }
+
+            HStack(spacing: 10) {
+                TextField("输入片名在线搜字幕（需先在「我的」填写 API Key）", text: $subtitleQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { Task { await searchSubtitles() } }
+                Button(isSearchingSubtitles ? "搜索中…" : "搜索") {
+                    Task { await searchSubtitles() }
+                }
+                .disabled(isSearchingSubtitles)
+                Button("本地导入") {
+                    importLocalSubtitle()
+                }
+            }
+
+            if let subtitleStatusText {
+                Text(subtitleStatusText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+
+            if !subtitleResults.isEmpty {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(subtitleResults) { sub in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(sub.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                                    Text("\(sub.sourceName) · \(sub.language) · \(sub.format.uppercased())")
+                                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("加载") {
+                                    Task { await loadRemoteSubtitle(sub) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(9)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                }
+                .frame(maxHeight: 190)
+            }
+
+            Divider()
+
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                GridRow {
+                    Text("字幕字号").font(.system(size: 12.5))
+                    Slider(value: $bindableStore.settings.subtitle.fontSize, in: 16...40)
+                    Text("\(Int(store.settings.subtitle.fontSize))").font(.system(size: 12, design: .monospaced))
+                }
+                GridRow {
+                    Text("时间偏移").font(.system(size: 12.5))
+                    Slider(value: $bindableStore.settings.subtitle.offsetSeconds, in: -15...15)
+                    Text(String(format: "%+.1fs", store.settings.subtitle.offsetSeconds)).font(.system(size: 12, design: .monospaced))
+                }
+            }
+            Toggle("显示半透明字幕底框", isOn: $bindableStore.settings.subtitle.showBackgroundPill)
+        }
+        .padding(22)
+        .frame(width: 560)
+    }
+
+    // MARK: - Playback Actions
+
+    private func loadCurrentResolution(startAt: Double) {
+        playbackError = nil
+        isBuffering = true
+        guard let res = session.currentResolution,
+              let url = URL(string: res.url) else {
+            playbackError = "当前线路没有返回有效的播放地址。"
+            isBuffering = false
+            return
+        }
+
+        var options: [String: Any] = [:]
+        if !res.headers.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = res.headers
+        }
+        let asset = AVURLAsset(url: url, options: options)
+        let item = AVPlayerItem(asset: asset)
+
+        statusObservation?.invalidate()
+        statusObservation = item.observe(\.status, options: [.new]) { observed, _ in
+            Task { @MainActor in
+                switch observed.status {
+                case .readyToPlay:
+                    isBuffering = false
+                    let dur = observed.duration.seconds
+                    if dur.isFinite && dur > 0 { duration = dur }
+                    if startAt > 2 {
+                        await player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
+                    }
+                    player.play()
+                    player.rate = playbackRate
+                    isPlaying = true
+                case .failed:
+                    isBuffering = false
+                    playbackError = observed.error?.localizedDescription ?? "当前编码或格式无法直接内嵌播放，建议点击「用第三方打开」。"
+                default:
+                    break
+                }
+            }
+        }
+
+        player.replaceCurrentItem(with: item)
+    }
+
+    private func setupTimeObserver() {
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.2, preferredTimescale: 600),
+            queue: .main
+        ) { time in
+            Task { @MainActor in
+                guard !isSeeking else { return }
+                let secs = time.seconds
+                guard secs.isFinite else { return }
+                currentTime = secs
+                timeAnchorDate = .now
+                if let dur = player.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
+                    duration = dur
+                }
+                isPlaying = player.rate > 0.01
+                if abs(secs - lastSaveTick) >= 5.0 && secs > 3 {
+                    lastSaveTick = secs
+                    saveProgress()
+                }
+            }
+        }
+    }
+
+    private func togglePlayPause() {
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+            saveProgress()
+        } else {
+            player.play()
+            player.rate = playbackRate
+            isPlaying = true
+        }
+        revealControls()
+    }
+
+    private func seek(by delta: Double) {
+        seek(to: min(max(currentTime + delta, 0), max(duration, 0)))
+    }
+
+    private func seek(to seconds: Double) {
+        currentTime = seconds
+        timeAnchorDate = .now
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        revealControls()
+    }
+
+    private func switchToEpisode(_ nextEpisode: MediaEpisode) async {
+        guard !isSwitchingEpisode else { return }
+        isSwitchingEpisode = true
+        defer { isSwitchingEpisode = false }
+
+        saveProgress()
+        let oldTempIDs = session.savedFileIDsToClean
+
+        do {
+            var newResolutions: [PlayableResolution] = []
+            var newTempIDs: [String] = []
+
+            if let direct = nextEpisode.streamURL, !direct.isEmpty {
+                newResolutions = [PlayableResolution(id: "direct", label: "直连", url: direct, headers: [:])]
+            } else {
+                guard let cookie = store.quarkCookie, !cookie.isEmpty else {
+                    store.showToast("请先登录网盘账号", isError: true)
+                    return
+                }
+                var targetFileID: String
+                if let shareToken = nextEpisode.shareFidToken, let fid = nextEpisode.fileId {
+                    var pwdID = session.sourceLine?.sharePwdID
+                    var stoken = session.sourceLine?.shareStoken
+                    if (pwdID == nil || stoken == nil), let shareURL = session.sourceLine?.shareURL {
+                        let listing = try await QuarkClient.shared.parseShare(
+                            urlString: shareURL,
+                            passcode: session.sourceLine?.passcode,
+                            cookie: cookie
+                        )
+                        pwdID = listing.pwdID
+                        stoken = listing.stoken
+                        session.sourceLine?.sharePwdID = pwdID
+                        session.sourceLine?.shareStoken = stoken
+                    }
+                    guard let pwdID, let stoken else {
+                        throw QuarkError.invalidShareLink
+                    }
+                    let tempDirID = try await QuarkClient.shared.ensureFolder(named: store.settings.tempFolderName, cookie: cookie)
+                    let saved = try await QuarkClient.shared.saveShareFile(
+                        pwdID: pwdID,
+                        stoken: stoken,
+                        fid: fid,
+                        shareFidToken: shareToken,
+                        toDirID: tempDirID,
+                        cookie: cookie
+                    )
+                    guard let firstSaved = saved.first else { throw QuarkError.noPlayableURL }
+                    targetFileID = firstSaved
+                    newTempIDs = saved
+                    store.trackTempFileIDs(saved)
+                } else if let fid = nextEpisode.fileId {
+                    targetFileID = fid
+                } else {
+                    throw QuarkError.noPlayableURL
+                }
+                newResolutions = try await QuarkClient.shared.resolvePlayableResolutions(
+                    fileID: targetFileID,
+                    preferHighest: store.settings.preferHighestQuality,
+                    cookie: cookie
+                )
+            }
+
+            if store.settings.autoCleanTempFolder,
+               !oldTempIDs.isEmpty,
+               let cookie = store.quarkCookie, !cookie.isEmpty {
+                Task {
+                    try? await QuarkClient.shared.deleteFiles(fileIDs: oldTempIDs, cookie: cookie)
+                    await MainActor.run {
+                        store.tempFileIDs.removeAll { oldTempIDs.contains($0) }
+                    }
+                }
+            }
+
+            let resume = store.resumePosition(for: session.item.id, episodeID: nextEpisode.id)
+            session.episode = nextEpisode
+            session.resolutions = newResolutions
+            session.selectedResolutionID = newResolutions.first?.id ?? "original"
+            session.resumeSeconds = resume
+            session.savedFileIDsToClean = newTempIDs
+            currentTime = 0
+            duration = 0
+            lastSaveTick = 0
+            loadCurrentResolution(startAt: resume)
+            store.showToast("正在播放：\(nextEpisode.title)")
+        } catch {
+            store.showToast("切换下一集失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func handleDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let u = item as? URL {
+                url = u
+            } else {
+                url = nil
+            }
+            guard let url, let data = try? Data(contentsOf: url) else { return }
+            let ext = url.pathExtension.lowercased()
+            Task { @MainActor in
+                if ["srt", "ass", "ssa", "vtt"].contains(ext) {
+                    let cues = SubtitleParser.parse(data: data, fileExtension: ext)
+                    activeSubtitle = SubtitleTrack(
+                        id: "drop-\(UUID().uuidString)",
+                        title: url.lastPathComponent,
+                        language: "本地",
+                        format: ext,
+                        cues: cues,
+                        sourceName: "拖入文件"
+                    )
+                    store.showToast("已加载字幕：\(url.lastPathComponent)（\(cues.count) 行）")
+                } else if ext == "xml" || ext == "json" {
+                    let parsed = ext == "json"
+                        ? DanmakuService.parseCommentsResponse(data: data)
+                        : DanmakuXMLParser.parse(data: data)
+                    danmakuComments = parsed
+                    danmakuEnabled = true
+                    store.showToast("已加载弹幕：\(parsed.count) 条")
+                }
+            }
+        }
+        return true
+    }
+
+    private func adjustVolume(by delta: Float) {
+        volume = min(max(volume + delta, 0), 1)
+        isMuted = volume == 0
+        player.volume = volume
+        player.isMuted = isMuted
+        revealControls()
+    }
+
+    private func stepSpeed(_ direction: Int) {
+        guard let idx = speeds.firstIndex(where: { abs($0 - playbackRate) < 0.01 }) else { return }
+        let next = min(max(idx + direction, 0), speeds.count - 1)
+        playbackRate = speeds[next]
+        if isPlaying { player.rate = playbackRate }
+        store.showToast(String(format: "倍速 %.2g×", playbackRate))
+    }
+
+    private func toggleFullScreen() {
+        NSApp.keyWindow?.toggleFullScreen(nil)
+    }
+
+    private func openInExternalPlayer() {
+        guard let urlStr = session.currentResolution?.url else {
+            store.showToast("当前没有可用播放地址", isError: true)
+            return
+        }
+        let outcome = ExternalPlayerLauncher.open(
+            urlString: urlStr,
+            preferredAppPath: store.settings.externalPlayerAppPath
+        )
+        switch outcome {
+        case let .success(appName):
+            player.pause()
+            isPlaying = false
+            store.showToast("已交给「\(appName)」打开")
+        case let .failure(err):
+            store.showToast(err.localizedDescription, isError: true)
+        }
+    }
+
+    private func revealControls() {
+        withAnimation(.easeOut(duration: 0.16)) {
+            controlsVisible = true
+        }
+        hideTask?.cancel()
+        hideTask = Task {
+            try? await Task.sleep(for: .seconds(3.2))
+            guard !Task.isCancelled, isPlaying, !isDanmakuPanelOpen, !isSubtitlePanelOpen else { return }
+            withAnimation(.easeIn(duration: 0.25)) {
+                controlsVisible = false
+            }
+        }
+    }
+
+    private func saveProgress() {
+        guard currentTime > 2 else { return }
+        store.recordProgress(
+            item: session.item,
+            sourceLineID: session.sourceLine?.id,
+            episode: session.episode,
+            positionSeconds: currentTime,
+            durationSeconds: duration
+        )
+    }
+
+    private func closePlayer() {
+        saveProgress()
+        teardown()
+        if store.settings.autoCleanTempFolder,
+           !session.savedFileIDsToClean.isEmpty,
+           let cookie = store.quarkCookie, !cookie.isEmpty {
+            let ids = session.savedFileIDsToClean
+            Task {
+                try? await QuarkClient.shared.deleteFiles(fileIDs: ids, cookie: cookie)
+                await MainActor.run {
+                    store.tempFileIDs.removeAll { ids.contains($0) }
+                }
+            }
+        }
+        onClose()
+    }
+
+    private func teardown() {
+        hideTask?.cancel()
+        statusObservation?.invalidate()
+        statusObservation = nil
+        if let observer = timeObserver {
+            player.removeTimeObserver(observer)
+            timeObserver = nil
+        }
+        player.pause()
+    }
+
+    // MARK: - Danmaku Actions
+
+    private func searchDanmaku() async {
+        let kw = danmakuQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else { return }
+        guard let cred = store.activeDanmakuCredential() else {
+            danmakuStatusText = "尚未添加在线弹幕接口，可直接把本地 .xml / .json 弹幕拖进播放画面，或去「我的 → 弹幕接口」添加。"
+            return
+        }
+        isSearchingDanmaku = true
+        danmakuStatusText = nil
+        defer { isSearchingDanmaku = false }
+        do {
+            danmakuSearchResults = try await danmakuService.searchAnime(
+                keyword: kw,
+                serverURL: cred.serverURL,
+                appID: cred.appID,
+                appSecret: cred.appSecret
+            )
+            if danmakuSearchResults.isEmpty {
+                danmakuStatusText = "未找到匹配弹幕，可检查接口地址或改用本地 XML 导入。"
+            }
+        } catch {
+            danmakuStatusText = "搜索失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func expandAnimeEpisodes(_ anime: DanmakuSearchAnime) async {
+        guard let cred = store.activeDanmakuCredential() else { return }
+        do {
+            let eps = try await danmakuService.fetchEpisodes(
+                animeID: anime.id,
+                serverURL: cred.serverURL,
+                appID: cred.appID,
+                appSecret: cred.appSecret
+            )
+            if let idx = danmakuSearchResults.firstIndex(where: { $0.id == anime.id }) {
+                danmakuSearchResults[idx].episodes = eps
+            }
+        } catch {
+            danmakuStatusText = "获取分集失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func loadDanmaku(episodeID: Int, title: String) async {
+        guard let cred = store.activeDanmakuCredential() else { return }
+        do {
+            let loaded = try await danmakuService.fetchComments(
+                episodeID: episodeID,
+                serverURL: cred.serverURL,
+                appID: cred.appID,
+                appSecret: cred.appSecret
+            )
+            danmakuComments = loaded
+            danmakuEnabled = true
+            danmakuStatusText = "已加载「\(title)」共 \(loaded.count) 条弹幕"
+            store.showToast("已加载 \(loaded.count) 条弹幕")
+        } catch {
+            danmakuStatusText = "加载弹幕失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func importLocalDanmaku() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.xml, .json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url,
+              let data = try? Data(contentsOf: url) else { return }
+        let parsed: [DanmakuComment]
+        if url.pathExtension.lowercased() == "json" {
+            parsed = DanmakuService.parseCommentsResponse(data: data)
+        } else {
+            parsed = DanmakuXMLParser.parse(data: data)
+        }
+        danmakuComments = parsed
+        danmakuEnabled = true
+        danmakuStatusText = "已从本地导入 \(parsed.count) 条弹幕"
+    }
+
+    // MARK: - Subtitle Actions
+
+    private func searchSubtitles() async {
+        let kw = subtitleQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else { return }
+        let subCred = store.activeSubtitleCredentials()
+        if subCred.openSubtitlesKey.isEmpty && subCred.assrtKey.isEmpty {
+            subtitleStatusText = "尚未添加在线字幕接口，可直接把本地字幕拖进播放画面，或去「我的 → 字幕接口」添加。"
+            return
+        }
+        isSearchingSubtitles = true
+        subtitleStatusText = nil
+        defer { isSearchingSubtitles = false }
+        let outcome = await subtitleService.search(
+            query: kw,
+            config: subCred.config,
+            openSubtitlesAPIKey: subCred.openSubtitlesKey,
+            assrtAPIKey: subCred.assrtKey
+        )
+        subtitleResults = outcome.results
+        if !outcome.errors.isEmpty {
+            subtitleStatusText = outcome.errors.joined(separator: "；")
+        } else if subtitleResults.isEmpty {
+            subtitleStatusText = "没有找到匹配字幕"
+        }
+    }
+
+    private func loadRemoteSubtitle(_ result: SubtitleSearchResult) async {
+        let subCred = store.activeSubtitleCredentials()
+        do {
+            let track = try await subtitleService.downloadTrack(
+                result: result,
+                config: subCred.config,
+                openSubtitlesAPIKey: subCred.openSubtitlesKey,
+                assrtAPIKey: subCred.assrtKey
+            )
+            activeSubtitle = track
+            subtitleStatusText = "已加载字幕：\(track.title)（\(track.cues.count) 行）"
+        } catch {
+            subtitleStatusText = "加载字幕失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func importLocalSubtitle() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "srt"),
+            UTType(filenameExtension: "ass"),
+            UTType(filenameExtension: "ssa"),
+            UTType(filenameExtension: "vtt")
+        ].compactMap { $0 }
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url,
+              let data = try? Data(contentsOf: url) else { return }
+        let cues = SubtitleParser.parse(data: data, fileExtension: url.pathExtension)
+        activeSubtitle = SubtitleTrack(
+            id: "local-\(UUID().uuidString)",
+            title: url.lastPathComponent,
+            language: "本地",
+            format: url.pathExtension,
+            cues: cues,
+            sourceName: "本地文件"
+        )
+        subtitleStatusText = "已加载本地字幕（\(cues.count) 行）"
+    }
+}
+
+private struct VideoSurfaceView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.player = player
+        view.controlsStyle = .none
+        view.videoGravity = .resizeAspect
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if nsView.player !== player {
+            nsView.player = player
+        }
+    }
+}

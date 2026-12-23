@@ -1,0 +1,451 @@
+import SwiftUI
+
+struct OnboardingSheet: View {
+    @Environment(AppStore.self) private var store
+    @State private var appearanceController = AppearanceController.shared
+
+    private var scheme: ColorScheme {
+        appearanceController.resolvedColorScheme(for: store.settings.appearance)
+    }
+
+    let isUpdateMode: Bool
+    let onFinish: () -> Void
+
+    @State private var step: Int = 0
+    private let totalSteps = 5
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header badge + skip button
+            HStack {
+                HStack(spacing: 6) {
+                    Image(systemName: isUpdateMode ? "sparkles" : "lightswitch.off")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(LightsOutTheme.accentBright)
+                    Text(isUpdateMode ? "版本更新 v\(AppVersionInfo.currentVersion)" : "欢迎使用关灯 v\(AppVersionInfo.currentVersion)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
+
+                Spacer()
+
+                Button("跳过引导") {
+                    onFinish()
+                }
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 26)
+            .padding(.top, 22)
+
+            // Main step stage
+            Group {
+                switch step {
+                case 0:
+                    welcomeStep
+                case 1:
+                    netdiskAndDoubanStep
+                case 2:
+                    searchSourceStep
+                case 3:
+                    posterDanmakuSubtitleStep
+                default:
+                    readyAndChangelogStep
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 30)
+            .padding(.vertical, 14)
+
+            Divider().opacity(0.4)
+
+            // Bottom progress dots + navigation
+            HStack {
+                HStack(spacing: 7) {
+                    ForEach(0..<totalSteps, id: \.self) { idx in
+                        Button {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                step = idx
+                            }
+                        } label: {
+                            Capsule()
+                                .fill(idx == step ? LightsOutTheme.accent : LightsOutTheme.tertiaryText(for: scheme).opacity(0.35))
+                                .frame(width: idx == step ? 22 : 7, height: 7)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Spacer()
+
+                if step > 0 {
+                    Button("上一步") {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                            step -= 1
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Button {
+                    if step + 1 < totalSteps {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                            step += 1
+                        }
+                    } else {
+                        onFinish()
+                    }
+                } label: {
+                    Text(step + 1 < totalSteps ? "下一步" : "开始使用")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 8)
+                        .background(LightsOutTheme.accentGradient(), in: .capsule)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 26)
+            .padding(.vertical, 16)
+        }
+        .frame(width: 680, height: 520)
+        .background(LightsOutTheme.canvas(for: scheme))
+        .environment(\.colorScheme, scheme)
+        .preferredColorScheme(scheme)
+    }
+
+    // MARK: - Step 0: Welcome & Theme
+
+    private var welcomeStep: some View {
+        @Bindable var bindableStore = store
+        return VStack(spacing: 18) {
+            ZStack {
+                Circle()
+                    .fill(LightsOutTheme.accent.opacity(0.18))
+                    .frame(width: 82, height: 82)
+                Image(systemName: "play.tv.fill")
+                    .font(.system(size: 34, weight: .semibold))
+                    .foregroundStyle(LightsOutTheme.accentGradient())
+            }
+
+            VStack(spacing: 6) {
+                Text(isUpdateMode ? "关灯已更新到 v\(AppVersionInfo.currentVersion)" : "关上灯，打开你的私人放映厅")
+                    .font(.system(size: 26, weight: .bold))
+                    .tracking(-0.5)
+                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                Text("100% 免费无广告 · 所有凭证仅存本机私密配置 · 花 1 分钟看看各项入口在哪儿")
+                    .font(.system(size: 13))
+                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+            }
+
+            // Quick theme switcher right in onboarding!
+            VStack(spacing: 10) {
+                Text("先挑一个你顺眼的外观")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                Picker("", selection: $bindableStore.settings.appearance) {
+                    ForEach(AppearanceMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 280)
+            }
+            .padding(16)
+            .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+
+            if isUpdateMode {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("本次更新亮点")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(LightsOutTheme.accent)
+                    ForEach(AppVersionInfo.releaseNotes, id: \.self) { note in
+                        HStack(alignment: .top, spacing: 8) {
+                            Circle().fill(LightsOutTheme.accent).frame(width: 5, height: 5).padding(.top, 6)
+                            Text(note)
+                                .font(.system(size: 12))
+                                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                        }
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LightsOutTheme.subtleCard(for: scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+    }
+
+    // MARK: - Step 1: Quark Drive & Douban
+
+    private var netdiskAndDoubanStep: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            stepHeader(
+                title: "登录你的网盘 & 同步豆瓣想看",
+                subtitle: "所有账号均通过官方网页在本地窗口登录，Cookie 仅存入本机私密配置（仅当前用户可读）。"
+            )
+
+            guideCard(
+                icon: "cloud.fill",
+                tint: CloudDriveProvider.quark.accentColor,
+                title: "夸克网盘（支持 88VIP 原画）",
+                path: "入口：底部「我的」→ 网盘账号 → 登录网盘",
+                detail: "登录后即可在「我的网盘」浏览、搜索并直接播放；解析分享链接时会自动转存到临时目录，关闭后自动清理不占空间。"
+            ) {
+                Button(store.hasQuarkCookie ? "已登录" : "立即登录") {
+                    onFinish()
+                    store.isQuarkLoginPresented = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(CloudDriveProvider.quark.accentColor)
+                .controlSize(.small)
+            }
+
+            guideCard(
+                icon: "film.stack.fill",
+                tint: Color(red: 0.20, green: 0.72, blue: 0.44),
+                title: "豆瓣影视同步（想看 / 在看 / 看过）",
+                path: "入口：底部「追剧」→ 豆瓣，或「我的」→ 豆瓣影视同步",
+                detail: "公开记录只需填豆瓣 ID / 主页链接，免登录直接拉取；私密记录点「登录豆瓣」即可本机只读同步全部「想看 / 在看 / 看过」，点击海报一键搜网盘资源。"
+            ) {
+                Button(store.hasDoubanCookie ? "已登录" : "去配置") {
+                    onFinish()
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        store.selectedTab = .settings
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    // MARK: - Step 2: Search Sources & Share Link
+
+    private var searchSourceStep: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            stepHeader(
+                title: "在哪里添加搜索源？",
+                subtitle: "「关灯」本身不内置任何影视站点，你可以随时按需要自由添加或关闭接口。"
+            )
+
+            guideCard(
+                icon: "magnifyingglass.circle.fill",
+                tint: LightsOutTheme.accent,
+                title: "配置聚合搜索源",
+                path: "入口：底部「我的」→ 搜索源 → 导入",
+                detail: "兼容第三方网盘聚合接口（自动筛选夸克链接）与通用 CMS JSON 接口；添加后可测速检查延迟和可用性。"
+            ) {
+                Button("去添加源") {
+                    onFinish()
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        store.selectedTab = .settings
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(LightsOutTheme.accent)
+                .controlSize(.small)
+            }
+
+            guideCard(
+                icon: "link.badge.plus",
+                tint: Color(red: 0.38, green: 0.54, blue: 1.0),
+                title: "免配置兜底：直接粘贴分享链接",
+                path: "入口：底部中间高亮「🔍」圆钮（或快捷键 ⌘K）",
+                detail: "就算暂未添加任何搜索源，也可以把夸克分享链接（连带提取码）直接粘进聚光灯搜索框，会自动识别并列出选集播放。"
+            ) {
+                Button("试一下") {
+                    onFinish()
+                    withAnimation(.easeInOut(duration: 0.26)) {
+                        store.isSearchPresented = true
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    // MARK: - Step 3: Poster Scraping, Danmaku, Subtitles
+
+    private var posterDanmakuSubtitleStep: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            stepHeader(
+                title: "海报墙 · 弹幕 · 字幕都在这里配",
+                subtitle: "每项都支持「免 Key 先用」，需要更高精度或更多源时，设置页旁边都带有一键申请链接。"
+            )
+
+            guideCard(
+                icon: "photo.artframe",
+                tint: Color(red: 0.88, green: 0.45, blue: 0.90),
+                title: "海报墙刮削（双模式）",
+                path: "「我的」→ 海报墙刮削",
+                detail: "默认「免配置自动」无需注册；切到「TMDB 接口」填免费 Key 后可获取 4K 横版背景大图与每周热门榜单。",
+                externalURL: URL(string: "https://www.themoviedb.org/settings/api"),
+                externalLabel: "申请 Key"
+            )
+
+            guideCard(
+                icon: "captions.bubble.fill",
+                tint: Color(red: 0.24, green: 0.72, blue: 0.95),
+                title: "弹幕（免配置自动 / 手动配置）",
+                path: "「我的」→ 弹幕",
+                detail: "默认免配置即可用，也可在播放页直接导入本地 XML 弹幕；切到「手动配置」可填入自建服务或官方凭证。",
+                externalURL: URL(string: "https://doc.dandanplay.com/open/"),
+                externalLabel: "开放平台"
+            )
+
+            guideCard(
+                icon: "text.bubble.fill",
+                tint: LightsOutTheme.accent,
+                title: "字幕（免配置自动 / 手动配置）",
+                path: "「我的」→ 字幕",
+                detail: "默认直接选本地 .srt / .ass / .vtt 字幕；切到「手动配置」填 Key 后可一键联网搜字幕。",
+                externalURL: URL(string: "https://www.opensubtitles.com/en/consumers"),
+                externalLabel: "申请 Key"
+            )
+        }
+    }
+
+    // MARK: - Step 4: Shortcuts & Release Notes
+
+    private var readyAndChangelogStep: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            stepHeader(
+                title: "常用快捷键 & 版本记录",
+                subtitle: "以后每次版本更新都会自动弹出这份说明，也可以随时在「我的」最底部重新打开。"
+            )
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                shortcutChip(keys: "⌘K", desc: "弹出聚焦搜索 / 粘贴链接")
+                shortcutChip(keys: "⌘1–4", desc: "切换首页 / 网盘 / 追剧 / 我的")
+                shortcutChip(keys: "Space", desc: "播放 / 暂停")
+                shortcutChip(keys: "← / →", desc: "快退 / 快进 10 秒")
+                shortcutChip(keys: "[ / ]", desc: "调整倍速（0.75×–3×）")
+                shortcutChip(keys: "D / F", desc: "开关弹幕 / 切换全屏")
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("v\(AppVersionInfo.currentVersion) 更新内容")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(LightsOutTheme.accent)
+                ForEach(AppVersionInfo.releaseNotes, id: \.self) { note in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(LightsOutTheme.accent)
+                            .padding(.top, 2)
+                        Text(note)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+
+            Text("提示：如果遇到编码特殊的视频，播放页右上角点「用第三方打开」即可交给本机其他播放器处理。")
+                .font(.system(size: 12))
+                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func stepHeader(title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 22, weight: .bold))
+                .tracking(-0.4)
+                .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+            Text(subtitle)
+                .font(.system(size: 12.5))
+                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+        }
+        .padding(.top, 4)
+    }
+
+    private func guideCard<Action: View>(
+        icon: String,
+        tint: Color,
+        title: String,
+        path: String,
+        detail: String,
+        @ViewBuilder action: () -> Action
+    ) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 42, height: 42)
+                .background(tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(title)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                    Spacer()
+                    action()
+                }
+                Text(path)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(detail)
+                    .font(.system(size: 12))
+                    .lineSpacing(2.5)
+                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+            }
+        }
+        .padding(14)
+        .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+    }
+
+    private func guideCard(
+        icon: String,
+        tint: Color,
+        title: String,
+        path: String,
+        detail: String,
+        externalURL: URL?,
+        externalLabel: String
+    ) -> some View {
+        guideCard(icon: icon, tint: tint, title: title, path: path, detail: detail) {
+            if let externalURL {
+                Link(destination: externalURL) {
+                    Label(externalLabel, systemImage: "arrow.up.right")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(LightsOutTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(LightsOutTheme.accent.opacity(0.12), in: .capsule)
+                }
+            }
+        }
+    }
+
+    private func shortcutChip(keys: String, desc: String) -> some View {
+        HStack(spacing: 10) {
+            Text(keys)
+                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
+            Text(desc)
+                .font(.system(size: 12))
+                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(LightsOutTheme.subtleCard(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
