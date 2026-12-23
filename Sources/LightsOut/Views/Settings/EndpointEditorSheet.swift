@@ -32,6 +32,28 @@ struct EndpointEditorSheet: View {
     @State private var showAdvanced: Bool = false
     @State private var selectedPresetID: String?
 
+    /// True for a remote http:// address (not localhost / LAN): API keys
+    /// would travel in plaintext. Warning only — saving stays allowed.
+    private var showInsecureHTTPWarning: Bool {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "http",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        if host == "localhost" || host == "::1" || host.hasSuffix(".local") {
+            return false
+        }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4 {
+            if parts[0] == 127 || parts[0] == 10 { return false }
+            if parts[0] == 192 && parts[1] == 168 { return false }
+            if parts[0] == 172 && (16...31).contains(parts[1]) { return false }
+            if parts[0] == 169 && parts[1] == 254 { return false }
+        }
+        return true
+    }
+
     private var presets: [EndpointPreset] {
         switch category {
         case .metadata:
@@ -221,6 +243,12 @@ struct EndpointEditorSheet: View {
                         }
                     }
                     .buttonStyle(.bordered)
+                }
+
+                if showInsecureHTTPWarning {
+                    Label("该地址为 http 明文传输，密钥可能被窃听。仍可保存，建议改用 https。", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
                 }
 
                 TextField("名称", text: $name, prompt: Text("例如：主线路"))

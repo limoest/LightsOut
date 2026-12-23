@@ -61,6 +61,9 @@ final class AppStore {
     var pendingSearchQuery: String = ""
 
     private let fileURL: URL
+    /// Serial queue for encoding + writing state off the main thread.
+    /// FIFO order guarantees an older snapshot never overwrites a newer one.
+    private let saveQueue = DispatchQueue(label: "com.lightsout.state-save", qos: .utility)
     private var saveTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
@@ -68,16 +71,11 @@ final class AppStore {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let dir = appSupport.appendingPathComponent("LightsOut", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         self.fileURL = dir.appendingPathComponent("state.json")
 
-        let loaded: PersistedState
-        if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode(PersistedState.self, from: data) {
-            loaded = decoded
-        } else {
-            loaded = PersistedState()
-        }
+        let loaded = Self.loadPersistedState(from: fileURL)
 
         self.settings = loaded.settings
         self.favorites = loaded.favorites
@@ -137,13 +135,15 @@ final class AppStore {
     }
 
     func reloadSecretsFromKeychain() {
-        hasQuarkCookie = !(KeychainStore.load(.quarkCookie) ?? "").isEmpty
-        hasDoubanCookie = !(KeychainStore.load(.doubanCookie) ?? "").isEmpty
-        tmdbAPIKey = KeychainStore.load(.tmdbAPIKey) ?? ""
-        danmakuAppID = KeychainStore.load(.danmakuAppID) ?? ""
-        danmakuAppSecret = KeychainStore.load(.danmakuAppSecret) ?? ""
-        openSubtitlesAPIKey = KeychainStore.load(.openSubtitlesAPIKey) ?? ""
-        assrtAPIKey = KeychainStore.load(.assrtAPIKey) ?? ""
+        // One cached read instead of seven separate file reads.
+        let all = KeychainStore.exportAll()
+        hasQuarkCookie = !(all[KeychainStore.Key.quarkCookie.rawValue] ?? "").isEmpty
+        hasDoubanCookie = !(all[KeychainStore.Key.doubanCookie.rawValue] ?? "").isEmpty
+        tmdbAPIKey = all[KeychainStore.Key.tmdbAPIKey.rawValue] ?? ""
+        danmakuAppID = all[KeychainStore.Key.danmakuAppID.rawValue] ?? ""
+        danmakuAppSecret = all[KeychainStore.Key.danmakuAppSecret.rawValue] ?? ""
+        openSubtitlesAPIKey = all[KeychainStore.Key.openSubtitlesAPIKey.rawValue] ?? ""
+        assrtAPIKey = all[KeychainStore.Key.assrtAPIKey.rawValue] ?? ""
     }
 
     func saveDoubanCookie(_ cookie: String) {
@@ -160,6 +160,11 @@ final class AppStore {
         KeychainStore.delete(.doubanCookie)
         hasDoubanCookie = false
         doubanProfile = nil
+        // Also clear the WebKit login state, otherwise reopening the
+        // login sheet would still be signed in and could re-extract
+        // the old cookie. AppStore is @MainActor, so this Task
+        // inherits the main actor isolation the cleaner requires.
+        Task { await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: "douban.com") }
         showToast("已退出豆瓣登录")
     }
 
@@ -207,6 +212,12 @@ final class AppStore {
             clearQuarkSession()
         } else {
             KeychainStore.saveRaw("", forKey: "drive_cookie_\(provider.rawValue)")
+            // Clear the WebKit login state for this drive's domain too
+            // (baidu.com / alipan.com / uc.cn / 115.com / 123pan.com),
+            // so reopening the login sheet is not still signed in.
+            // `.other` has an empty cookieDomain and the cleaner no-ops.
+            let domain = provider.cookieDomain
+            Task { await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: domain) }
             showToast("已退出\(provider.fullName)登录")
         }
     }
@@ -215,6 +226,10 @@ final class AppStore {
         KeychainStore.delete(.quarkCookie)
         hasQuarkCookie = false
         quarkProfile = nil
+        // Also clear the WebKit login state for quark.cn, otherwise
+        // reopening the login sheet would still be signed in and
+        // could re-extract the old cookie.
+        Task { await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: CloudDriveProvider.quark.cookieDomain) }
         showToast("已退出网盘登录")
     }
 
@@ -486,12 +501,87 @@ final class AppStore {
             tempFileIDs: tempFileIDs
         )
         let targetURL = fileURL
+        let queue = saveQueue
         saveTask = Task {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: targetURL, options: .atomic)
+            // Encode + write off the main thread. The serial queue keeps
+            // saves in order; cancelling only drops a superseded snapshot
+            // that has not been enqueued yet, never the latest one.
+            queue.async {
+                Self.writeStateSnapshot(snapshot, to: targetURL)
             }
+        }
+    }
+
+    /// Moves an undecodable file aside as `<name>.corrupt-<timestamp>` so a
+    /// later save can never silently overwrite the only copy of the data.
+    private nonisolated static func preserveCorruptFile(at url: URL) {
+        let fm = FileManager.default
+        let stamp = Int(Date().timeIntervalSince1970)
+        var destination = url.appendingPathExtension("corrupt-\(stamp)")
+        var suffix = 1
+        while fm.fileExists(atPath: destination.path) {
+            destination = url.appendingPathExtension("corrupt-\(stamp)-\(suffix)")
+            suffix += 1
+        }
+        do {
+            try fm.moveItem(at: url, to: destination)
+        } catch {
+            if (try? fm.copyItem(at: url, to: destination)) != nil {
+                try? fm.removeItem(at: url)
+            }
+        }
+        AppLog.general.error("Preserved undecodable state file as \(destination.lastPathComponent, privacy: .public)")
+    }
+
+    /// Loads state, recovering from `state.json.bak` when the main file is
+    /// missing or undecodable (the corrupt original is preserved, never
+    /// silently overwritten by defaults).
+    private nonisolated static func loadPersistedState(from fileURL: URL) -> PersistedState {
+        let fm = FileManager.default
+        let backupURL = fileURL.appendingPathExtension("bak")
+        func decode(_ url: URL) -> PersistedState? {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode(PersistedState.self, from: data)
+        }
+        if fm.fileExists(atPath: fileURL.path) {
+            if let decoded = decode(fileURL) {
+                return decoded
+            }
+            preserveCorruptFile(at: fileURL)
+            if let backup = decode(backupURL) {
+                try? fm.copyItem(at: backupURL, to: fileURL)
+                return backup
+            }
+            return PersistedState()
+        }
+        if let backup = decode(backupURL) {
+            try? fm.copyItem(at: backupURL, to: fileURL)
+            return backup
+        }
+        return PersistedState()
+    }
+
+    /// Encodes and atomically writes a snapshot, keeping the previous
+    /// version as `state.json.bak`. Must only run on `saveQueue`
+    /// (or via `saveQueue.sync`) so writes stay serialized and ordered.
+    private nonisolated static func writeStateSnapshot(_ snapshot: PersistedState, to fileURL: URL) {
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        let fm = FileManager.default
+        let backupURL = fileURL.appendingPathExtension("bak")
+        if fm.fileExists(atPath: fileURL.path) {
+            try? fm.removeItem(at: backupURL)
+            try? fm.copyItem(at: fileURL, to: backupURL)
+        }
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            // Guarantee a backup exists even after the very first write.
+            if !fm.fileExists(atPath: backupURL.path) {
+                try? fm.copyItem(at: fileURL, to: backupURL)
+            }
+        } catch {
+            AppLog.general.error("Failed to save state: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -668,8 +758,12 @@ final class AppStore {
             quarkProfile: quarkProfile,
             tempFileIDs: tempFileIDs
         )
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: fileURL, options: .atomic)
+        let targetURL = fileURL
+        // Same serial queue as scheduleSave: this runs after any save that
+        // was already enqueued, so an older snapshot can never overwrite
+        // it, and it waits until the write has actually finished.
+        saveQueue.sync {
+            Self.writeStateSnapshot(snapshot, to: targetURL)
         }
     }
 

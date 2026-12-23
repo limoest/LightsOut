@@ -36,7 +36,7 @@
 - **我的网盘与追剧**：支持夸克网盘文件浏览、搜索、原画直链播放与临时转存自动清理；支持切换主流网盘并同步豆瓣「想看 / 在看 / 看过」与头像。
 - **可插拔聚合搜索**：聚焦式搜索框（`⌘K`），支持一键粘贴导入第三方网盘聚合接口或通用 CMS JSON，多源并发搜片并可随时切换来源；也支持直接粘贴夸克分享链接解析选集。
 - **内置播放器 + 弹幕 + 字幕**：支持倍速、选集连播、60fps 流畅弹幕渲染、本地拖入 `.srt / .ass / .vtt` 字幕与 `.xml / .json` 弹幕，支持默认开启弹幕与默认开启字幕，并支持一键「用第三方打开」调用本机其他播放器。
-- **零账号门槛 iCloud 同步**：通过系统 iCloud 云盘自动合并观看进度、追剧收藏、接口配置与可选密钥；所有登录凭证与密钥仅保存在本机 `~/Library/Application Support/LightsOut/secrets.json`（`0600` 仅当前用户可读）。
+- **零账号门槛 iCloud 同步**：通过系统 iCloud 云盘自动合并观看进度、追剧收藏、接口配置与登录凭证 / 密钥，换一台 Mac 登录同一 iCloud 即可恢复全部配置，不用重新登录各网盘。本机副本保存在 `~/Library/Application Support/LightsOut/secrets.json`（`0600` 仅当前用户可读）；同步文件包含你的登录凭证，请勿分享给他人。
 
 ## 快捷键
 
@@ -63,7 +63,7 @@ SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk swift test
 # 编译并打包 dist/关灯.app
 ./scripts/build_app.sh
 
-# 打包可分发的 DMG 安装镜像（dist/关灯-v1.4.2-arm64.dmg）
+# 打包可分发的 DMG 安装镜像（dist/LightsOut-v1.4.2-arm64.dmg）
 ./scripts/build_dmg.sh
 ```
 
@@ -72,7 +72,7 @@ SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk swift test
 ## 隐私与免责声明
 
 - 本项目为纯客户端播放器与元数据展示工具，**不内置、不提供、不传播任何第三方影视资源或搜索源**。
-- 所有搜索接口、网盘账号、元数据密钥均由用户自行配置并仅保存在本地设备，不向开发者或无关第三方上传任何数据。
+- 所有搜索接口、网盘账号、元数据密钥均由用户自行配置，保存在本地设备，并同步到用户自己的 iCloud 云盘（用于多设备恢复配置与登录态）；不向开发者或无关第三方上传任何数据。iCloud 同步文件包含登录凭证，请勿分享给他人。
 - 请仅将本软件用于合法合规的个人影音管理与学习用途。
 
 ## License

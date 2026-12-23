@@ -34,6 +34,28 @@ struct SourceEditorSheet: View {
     @State private var customChannels: String = ""
     @State private var showAdvanced: Bool = false
 
+    /// True for a remote http:// address (not localhost / LAN): credentials
+    /// would travel in plaintext. Warning only — saving stays allowed.
+    private var showInsecureHTTPWarning: Bool {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "http",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        if host == "localhost" || host == "::1" || host.hasSuffix(".local") {
+            return false
+        }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4 {
+            if parts[0] == 127 || parts[0] == 10 { return false }
+            if parts[0] == 192 && parts[1] == 168 { return false }
+            if parts[0] == 172 && (16...31).contains(parts[1]) { return false }
+            if parts[0] == 169 && parts[1] == 254 { return false }
+        }
+        return true
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(source == nil ? "添加搜索源" : "编辑搜索源")
@@ -61,6 +83,12 @@ struct SourceEditorSheet: View {
                         }
                     }
                     .buttonStyle(.bordered)
+                }
+
+                if showInsecureHTTPWarning {
+                    Label("该地址为 http 明文传输，账号密码或 Token 可能被窃听。仍可保存，建议改用 https。", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
                 }
 
                 TextField("名称", text: $name, prompt: Text("贴地址后自动填"))

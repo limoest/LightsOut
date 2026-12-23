@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 nonisolated struct MetadataMatch: Sendable, Hashable {
     var tmdbID: Int?
@@ -18,7 +19,44 @@ nonisolated struct MetadataService {
     init() {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 20
         self.session = URLSession(configuration: config)
+    }
+
+    private static let log = os.Logger(subsystem: "LightsOut", category: "Metadata")
+
+    /// GET helper with HTTP status validation and one retry on network
+    /// errors / 5xx. The public API still returns []/nil on failure (callers
+    /// treat metadata as best-effort), but failures are now distinguishable
+    /// in the log instead of silently looking like "no match".
+    private func fetchData(_ request: URLRequest, label: String) async -> Data? {
+        var req = request
+        req.timeoutInterval = 10
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+            do {
+                let (data, response) = try await session.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    Self.log.error("\(label, privacy: .public) failed with HTTP \(http.statusCode)")
+                    if http.statusCode >= 500, attempt == 0 {
+                        continue
+                    }
+                    return nil
+                }
+                return data
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    return nil
+                }
+                Self.log.error("\(label, privacy: .public) request failed: \(error.localizedDescription, privacy: .public)")
+                if attempt == 1 {
+                    return nil
+                }
+            }
+        }
+        return nil
     }
 
     func fetchHomeTrending(mode: MetadataMode, tmdbAPIKey: String, proxyURL: String) async -> [MediaItem] {
@@ -37,7 +75,7 @@ nonisolated struct MetadataService {
             request.setValue("Bearer \(tmdbAPIKey)", forHTTPHeaderField: "Authorization")
         }
 
-        guard let (data, _) = try? await session.data(for: request),
+        guard let data = await fetchData(request, label: "TMDB trending"),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = json["results"] as? [[String: Any]] else {
             return []
@@ -112,7 +150,7 @@ nonisolated struct MetadataService {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
 
-        guard let (data, _) = try? await session.data(for: request),
+        guard let data = await fetchData(request, label: "TMDB search"),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = json["results"] as? [[String: Any]] else {
             return nil
@@ -162,7 +200,7 @@ nonisolated struct MetadataService {
             URLQueryItem(name: "limit", value: "5")
         ]
         guard let url = components?.url,
-              let (data, _) = try? await session.data(from: url),
+              let data = await fetchData(URLRequest(url: url), label: "iTunes catalog search"),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = json["results"] as? [[String: Any]],
               !results.isEmpty else {

@@ -48,10 +48,20 @@ struct DoubanLoginSheet: View {
         }
         .frame(width: 860, height: 620)
         .onAppear {
-            if let url = URL(string: "https://accounts.douban.com/passport/login") {
-                webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-                webView.load(URLRequest(url: url))
-            }
+            Task { await prepareAndLoadLoginPage() }
+        }
+    }
+
+    /// 本地已没有保存的豆瓣登录态（例如刚退出登录）时，先清掉 WebKit 里
+    /// douban.com 的 Cookie 与站点数据，再打开登录页，避免退出后重新打开
+    /// 仍是已登录状态、把旧 Cookie 又提取回来。
+    private func prepareAndLoadLoginPage() async {
+        if !store.hasDoubanCookie {
+            await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: "douban.com")
+        }
+        if let url = URL(string: "https://accounts.douban.com/passport/login") {
+            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+            webView.load(URLRequest(url: url))
         }
     }
 
@@ -64,7 +74,12 @@ struct DoubanLoginSheet: View {
                 continuation.resume(returning: list)
             }
         }
-        let doubanCookies = cookies.filter { $0.domain.contains("douban.com") }
+        let now = Date()
+        let doubanCookies = cookies.filter { cookie in
+            WebLoginSessionCleaner.cookieDomain(cookie.domain, matches: "douban.com")
+                && !cookie.value.isEmpty
+                && (cookie.expiresDate.map { $0 > now } ?? true)
+        }
         let cookieHeader = doubanCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
 
         guard cookieHeader.contains("dbcl2=") else {

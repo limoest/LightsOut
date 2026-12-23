@@ -6,7 +6,60 @@ nonisolated struct SubtitleService {
     init() {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 30
         self.session = URLSession(configuration: config)
+    }
+
+    private enum ServiceError: LocalizedError {
+        case httpError(Int, String)
+        case invalidResponse(String)
+
+        var errorDescription: String? {
+            switch self {
+            case let .httpError(code, label): "\(label) 返回错误（HTTP \(code)）"
+            case let .invalidResponse(label): "\(label) 返回内容无法识别"
+            }
+        }
+    }
+
+    /// Validates HTTP status so failures surface in `search`'s errors
+    /// instead of looking like "no subtitles found". GETs retry once on
+    /// network errors / 5xx; POSTs (download-link requests) never retry.
+    private func validatedData(_ request: URLRequest, label: String) async throws -> Data {
+        var req = request
+        if req.timeoutInterval == 60 {
+            req.timeoutInterval = 12
+        }
+        let isGET = (req.httpMethod ?? "GET") == "GET"
+        let maxAttempts = isGET ? 2 : 1
+        var lastError: Error = ServiceError.invalidResponse(label)
+        for attempt in 0..<maxAttempts {
+            if attempt > 0 {
+                try await Task.sleep(for: .milliseconds(350))
+            }
+            do {
+                let (data, response) = try await session.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw ServiceError.httpError(http.statusCode, label)
+                }
+                return data
+            } catch let error as ServiceError {
+                lastError = error
+                if case let .httpError(code, _) = error, code >= 500, attempt + 1 < maxAttempts {
+                    continue
+                }
+                throw error
+            } catch {
+                lastError = error
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw error
+                }
+                if attempt + 1 == maxAttempts {
+                    throw error
+                }
+            }
+        }
+        throw lastError
     }
 
     func search(
@@ -15,28 +68,42 @@ nonisolated struct SubtitleService {
         openSubtitlesAPIKey: String,
         assrtAPIKey: String
     ) async -> (results: [SubtitleSearchResult], errors: [String]) {
-        var results: [SubtitleSearchResult] = []
-        var errors: [String] = []
+        // Both sources run concurrently; result/error order stays
+        // OpenSubtitles first, then 射手网, as before.
+        async let openSubtitles = collectOpenSubtitles(query: query, config: config, apiKey: openSubtitlesAPIKey)
+        async let assrt = collectAssrt(query: query, config: config, apiKey: assrtAPIKey)
 
-        if !openSubtitlesAPIKey.isEmpty {
-            do {
-                let items = try await searchOpenSubtitles(query: query, baseURL: config.openSubtitlesBaseURL, apiKey: openSubtitlesAPIKey, language: config.preferredLanguage)
-                results.append(contentsOf: items)
-            } catch {
-                errors.append("OpenSubtitles：\(error.localizedDescription)")
-            }
+        let (osResults, osErrors) = await openSubtitles
+        let (assrtResults, assrtErrors) = await assrt
+        return (osResults + assrtResults, osErrors + assrtErrors)
+    }
+
+    private func collectOpenSubtitles(
+        query: String,
+        config: SubtitleConfig,
+        apiKey: String
+    ) async -> (results: [SubtitleSearchResult], errors: [String]) {
+        guard !apiKey.isEmpty else { return ([], []) }
+        do {
+            let items = try await searchOpenSubtitles(query: query, baseURL: config.openSubtitlesBaseURL, apiKey: apiKey, language: config.preferredLanguage)
+            return (items, [])
+        } catch {
+            return ([], ["OpenSubtitles：\(error.localizedDescription)"])
         }
+    }
 
-        if !assrtAPIKey.isEmpty {
-            do {
-                let items = try await searchAssrt(query: query, baseURL: config.assrtBaseURL, token: assrtAPIKey)
-                results.append(contentsOf: items)
-            } catch {
-                errors.append("射手网：\(error.localizedDescription)")
-            }
+    private func collectAssrt(
+        query: String,
+        config: SubtitleConfig,
+        apiKey: String
+    ) async -> (results: [SubtitleSearchResult], errors: [String]) {
+        guard !apiKey.isEmpty else { return ([], []) }
+        do {
+            let items = try await searchAssrt(query: query, baseURL: config.assrtBaseURL, token: apiKey)
+            return (items, [])
+        } catch {
+            return ([], ["射手网：\(error.localizedDescription)"])
         }
-
-        return (results, errors)
     }
 
     func downloadTrack(
@@ -46,7 +113,7 @@ nonisolated struct SubtitleService {
         assrtAPIKey: String
     ) async throws -> SubtitleTrack {
         if let direct = result.downloadURL, let url = URL(string: direct) {
-            let (data, _) = try await session.data(from: url)
+            let data = try await validatedData(URLRequest(url: url), label: "字幕下载")
             let cues = SubtitleParser.parse(data: data, fileExtension: result.format)
             return SubtitleTrack(
                 id: result.id,
@@ -67,13 +134,13 @@ nonisolated struct SubtitleService {
             req.setValue(openSubtitlesAPIKey, forHTTPHeaderField: "Api-Key")
             req.setValue("LightsOut macOS 1.0", forHTTPHeaderField: "User-Agent")
             req.httpBody = try JSONSerialization.data(withJSONObject: ["file_id": fileID])
-            let (data, _) = try await session.data(for: req)
+            let data = try await validatedData(req, label: "OpenSubtitles 下载链接")
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let link = json["link"] as? String,
                   let dlURL = URL(string: link) else {
                 throw URLError(.cannotParseResponse)
             }
-            let (subData, _) = try await session.data(from: dlURL)
+            let subData = try await validatedData(URLRequest(url: dlURL), label: "字幕下载")
             let cues = SubtitleParser.parse(data: subData, fileExtension: result.format)
             return SubtitleTrack(
                 id: result.id,
@@ -93,7 +160,7 @@ nonisolated struct SubtitleService {
                 URLQueryItem(name: "id", value: "\(subID)")
             ]
             guard let url = comps.url else { throw URLError(.badURL) }
-            let (data, _) = try await session.data(from: url)
+            let data = try await validatedData(URLRequest(url: url), label: "射手网详情")
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let sub = json["sub"] as? [String: Any],
                   let subs = sub["subs"] as? [[String: Any]],
@@ -120,7 +187,7 @@ nonisolated struct SubtitleService {
             guard let dlStr = downloadStr, let dlURL = URL(string: dlStr) else {
                 throw URLError(.resourceUnavailable)
             }
-            let (subData, _) = try await session.data(from: dlURL)
+            let subData = try await validatedData(URLRequest(url: dlURL), label: "字幕下载")
             let cues = SubtitleParser.parse(data: subData, fileExtension: resolvedFormat)
             guard !cues.isEmpty else {
                 throw URLError(.cannotDecodeContentData)
@@ -150,10 +217,10 @@ nonisolated struct SubtitleService {
         req.setValue(apiKey, forHTTPHeaderField: "Api-Key")
         req.setValue("LightsOut macOS 1.0", forHTTPHeaderField: "User-Agent")
 
-        let (data, _) = try await session.data(for: req)
+        let data = try await validatedData(req, label: "OpenSubtitles")
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = json["data"] as? [[String: Any]] else {
-            return []
+            throw ServiceError.invalidResponse("OpenSubtitles")
         }
 
         return list.compactMap { entry in
@@ -184,11 +251,11 @@ nonisolated struct SubtitleService {
             URLQueryItem(name: "cnt", value: "10")
         ]
         guard let url = comps.url else { throw URLError(.badURL) }
-        let (data, _) = try await session.data(from: url)
+        let data = try await validatedData(URLRequest(url: url), label: "射手网")
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let sub = json["sub"] as? [String: Any],
               let list = sub["subs"] as? [[String: Any]] else {
-            return []
+            throw ServiceError.invalidResponse("射手网")
         }
         return list.compactMap { entry in
             guard let id = entry["id"] as? Int else { return nil }

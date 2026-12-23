@@ -259,8 +259,18 @@ enum AppVersionInfo {
     static let githubRepo = "limoest/LightsOut"
     static let githubURL = "https://github.com/limoest/LightsOut"
 
+    /// Single source of truth is `CFBundleShortVersionString` in
+    /// Resources/Info.plist (the build scripts read the version from
+    /// there too). The literal below is only a fallback for running
+    /// outside an app bundle (e.g. `swift run` / unit tests) where
+    /// Bundle.main has no Info.plist — keep it in sync with Info.plist
+    /// at release time, but never rely on it in the shipped app.
     static let currentVersion: String = {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.2"
+        if let bundled = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+           !bundled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return bundled
+        }
+        return "1.4.2" // fallback only; see comment above
     }()
 
     static let releaseNotes: [String] = [

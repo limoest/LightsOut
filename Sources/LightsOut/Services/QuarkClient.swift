@@ -27,6 +27,9 @@ struct QuarkShareListing: Sendable {
     var stoken: String
     var title: String
     var files: [NetdiskFile]
+    /// True when share traversal hit a safety cap (depth / folder count /
+    /// total files), so `files` may not contain everything in the share.
+    var truncated: Bool = false
 }
 
 actor QuarkClient {
@@ -132,7 +135,28 @@ actor QuarkClient {
 
     // MARK: - File Browsing
 
+    /// Paginated directory listing: keeps fetching until a short page
+    /// comes back (max 20 pages as a safety cap), de-duplicated by fid so
+    /// a misbehaving endpoint repeating pages cannot loop forever.
     func listFiles(parentID: String = "0", cookie: String, page: Int = 1, size: Int = 100) async throws -> [NetdiskFile] {
+        guard !cookie.isEmpty else { throw QuarkError.missingCookie }
+        let pageSize = max(size, 1)
+        var all: [NetdiskFile] = []
+        var seen = Set<String>()
+        var currentPage = max(page, 1)
+        for _ in 0..<20 {
+            let (batch, rawCount) = try await listFilesPage(parentID: parentID, cookie: cookie, page: currentPage, size: pageSize)
+            let fresh = batch.filter { seen.insert($0.id).inserted }
+            all.append(contentsOf: fresh)
+            if rawCount < pageSize || fresh.isEmpty {
+                break
+            }
+            currentPage += 1
+        }
+        return all
+    }
+
+    private func listFilesPage(parentID: String, cookie: String, page: Int, size: Int) async throws -> (files: [NetdiskFile], rawCount: Int) {
         guard !cookie.isEmpty else { throw QuarkError.missingCookie }
         let encodedParent = Self.encodeQueryValue(parentID)
         let urlString = "\(Self.driveBase)/file/sort?pr=ucpro&fr=pc&pdir_fid=\(encodedParent)&_page=\(page)&_size=\(size)&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,file_name:asc"
@@ -141,9 +165,9 @@ actor QuarkClient {
 
         guard let data = json["data"] as? [String: Any],
               let list = data["list"] as? [[String: Any]] else {
-            return []
+            return ([], 0)
         }
-        return list.compactMap { dict in
+        let files = list.compactMap { dict in
             guard let fid = dict["fid"] as? String,
                   let name = dict["file_name"] as? String else { return nil }
             let fileType = (dict["file_type"] as? Int) ?? ((dict["dir"] as? Bool == true) ? 0 : 1)
@@ -166,20 +190,38 @@ actor QuarkClient {
                 shareFidToken: nil
             )
         }
+        return (files, list.count)
     }
 
+    /// Paginated own-drive search (80 per page, max 10 pages). 
     func searchOwnFiles(keyword: String, cookie: String) async throws -> [NetdiskFile] {
         guard !cookie.isEmpty else { throw QuarkError.missingCookie }
+        let pageSize = 80
+        var all: [NetdiskFile] = []
+        var seen = Set<String>()
+        for page in 1...10 {
+            let (batch, rawCount) = try await searchOwnFilesPage(keyword: keyword, cookie: cookie, page: page, size: pageSize)
+            let fresh = batch.filter { seen.insert($0.id).inserted }
+            all.append(contentsOf: fresh)
+            if rawCount < pageSize || fresh.isEmpty {
+                break
+            }
+        }
+        return all
+    }
+
+    private func searchOwnFilesPage(keyword: String, cookie: String, page: Int, size: Int) async throws -> (files: [NetdiskFile], rawCount: Int) {
+        guard !cookie.isEmpty else { throw QuarkError.missingCookie }
         let encoded = Self.encodeQueryValue(keyword)
-        let urlString = "\(Self.driveBase)/file/search?pr=ucpro&fr=pc&q=\(encoded)&_page=1&_size=80&_fetch_total=1&_sort=file_type:asc,updated_at:desc"
+        let urlString = "\(Self.driveBase)/file/search?pr=ucpro&fr=pc&q=\(encoded)&_page=\(page)&_size=\(size)&_fetch_total=1&_sort=file_type:asc,updated_at:desc" 
         let json = try await fetchJSON(urlString: urlString, method: "GET", cookie: cookie)
         try ensureSuccess(json)
 
         guard let data = json["data"] as? [String: Any],
               let list = data["list"] as? [[String: Any]] else {
-            return []
+            return ([], 0)
         }
-        return list.compactMap { dict in
+        let files = list.compactMap { dict in
             guard let fid = dict["fid"] as? String,
                   let name = dict["file_name"] as? String else { return nil }
             let isFolder = (dict["file_type"] as? Int) == 0 || (dict["dir"] as? Bool == true)
@@ -195,9 +237,10 @@ actor QuarkClient {
                 shareFidToken: nil
             )
         }
+        return (files, list.count)
     }
 
-    // MARK: - Share Link Parsing
+    // MARK: - Share Link Parsing 
 
     func parseShare(urlString: String, passcode: String?, cookie: String) async throws -> QuarkShareListing {
         guard !cookie.isEmpty else { throw QuarkError.missingCookie }
@@ -220,18 +263,20 @@ actor QuarkClient {
         let shareTitle = (tokenData["title"] as? String) ?? "网盘分享"
 
         var videos: [NetdiskFile] = []
+        var truncated = false
         try await collectShareVideos(
             pwdID: extracted.pwdID,
             stoken: stoken,
             pdirFid: "0",
             cookie: cookie,
             depth: 0,
-            results: &videos
+            results: &videos,
+            truncated: &truncated
         )
 
         guard !videos.isEmpty else { throw QuarkError.emptyVideoList }
         videos.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        return QuarkShareListing(pwdID: extracted.pwdID, stoken: stoken, title: shareTitle, files: videos)
+        return QuarkShareListing(pwdID: extracted.pwdID, stoken: stoken, title: shareTitle, files: videos, truncated: truncated)
     }
 
     private func collectShareVideos(
@@ -240,26 +285,37 @@ actor QuarkClient {
         pdirFid: String,
         cookie: String,
         depth: Int,
-        results: inout [NetdiskFile]
+        results: inout [NetdiskFile],
+        truncated: inout Bool
     ) async throws {
-        guard depth <= 3, results.count < 200 else { return }
+        // Safety caps (depth 4 / 1000 videos); hitting one marks the
+        // listing as truncated instead of silently dropping files.
+        guard depth <= 4, results.count < 1000 else {
+            truncated = true
+            return
+        } 
         let encodedToken = Self.encodeQueryValue(stoken)
         let encodedPwdID = Self.encodeQueryValue(pwdID)
         let encodedParent = Self.encodeQueryValue(pdirFid)
-        let urlString = "\(Self.driveBase)/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=\(encodedPwdID)&stoken=\(encodedToken)&pdir_fid=\(encodedParent)&force=0&_page=1&_size=100&_fetch_total=1&_sort=file_type:asc,file_name:asc"
+        var subFolders: [String] = []
+        var seenFolders = Set<String>()
+        // Page through this folder (100 per page, max 10 pages).
+        for page in 1...10 {
+        let urlString = "\(Self.driveBase)/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=\(encodedPwdID)&stoken=\(encodedToken)&pdir_fid=\(encodedParent)&force=0&_page=\(page)&_size=100&_fetch_total=1&_sort=file_type:asc,file_name:asc"
         let json = try await fetchJSON(urlString: urlString, method: "GET", cookie: cookie)
         try ensureSuccess(json)
 
         guard let data = json["data"] as? [String: Any],
-              let list = data["list"] as? [[String: Any]] else { return }
+              let list = data["list"] as? [[String: Any]] else { break }
 
-        var subFolders: [String] = []
         for dict in list {
             guard let fid = dict["fid"] as? String,
                   let name = dict["file_name"] as? String else { continue }
             let isFolder = (dict["file_type"] as? Int) == 0 || (dict["dir"] as? Bool == true)
             if isFolder {
-                subFolders.append(fid)
+                if seenFolders.insert(fid).inserted {
+                    subFolders.append(fid)
+                }
             } else {
                 let file = NetdiskFile(
                     id: fid,
@@ -273,21 +329,37 @@ actor QuarkClient {
                     shareFidToken: dict["share_fid_token"] as? String
                 )
                 if file.isVideo {
-                    results.append(file)
-                }
+                    if results.count < 1000 {
+                        results.append(file)
+                    } else {
+                        truncated = true
+                    }
+                } 
             }
         }
 
-        for folderID in subFolders.prefix(8) {
+        if list.count < 100 {
+            break
+        }
+        if page == 10 {
+            truncated = true
+        }
+        }
+
+        if subFolders.count > 32 {
+            truncated = true
+        }
+        for folderID in subFolders.prefix(32) {
             try await collectShareVideos(
                 pwdID: pwdID,
                 stoken: stoken,
                 pdirFid: folderID,
                 cookie: cookie,
                 depth: depth + 1,
-                results: &results
+                results: &results,
+                truncated: &truncated
             )
-        }
+        } 
     }
 
     // MARK: - Temp Save & Cleanup
@@ -392,18 +464,23 @@ actor QuarkClient {
         guard !cookie.isEmpty else { throw QuarkError.missingCookie }
         let headers = Self.playbackHeaders(cookie: cookie)
         var resolutions: [PlayableResolution] = []
+        // Keep each endpoint's real failure reason instead of swallowing it
+        // with try?, so the final error can say what actually went wrong.
+        var failureReasons: [String] = []
 
         // 1. Try direct original download URL (best for 88VIP / SVIP 4K HDR)
-        if let rawJSON = try? await fetchJSON(
-            urlString: "\(Self.driveBase)/file/download?pr=ucpro&fr=pc",
-            method: "POST",
-            body: ["fids": [fileID]],
-            cookie: cookie
-        ),
-           let dataArr = rawJSON["data"] as? [[String: Any]],
-           let first = dataArr.first,
-           let downloadURL = first["download_url"] as? String,
-           !downloadURL.isEmpty {
+        do {
+            let rawJSON = try await fetchJSON(
+                urlString: "\(Self.driveBase)/file/download?pr=ucpro&fr=pc",
+                method: "POST",
+                body: ["fids": [fileID]],
+                cookie: cookie
+            )
+            try ensureSuccess(rawJSON)
+            if let dataArr = rawJSON["data"] as? [[String: Any]],
+               let first = dataArr.first,
+               let downloadURL = first["download_url"] as? String,
+               !downloadURL.isEmpty {
             resolutions.append(PlayableResolution(
                 id: "original",
                 label: "原画直链",
@@ -413,17 +490,25 @@ actor QuarkClient {
                 width: nil,
                 height: nil
             ))
+            } else {
+                failureReasons.append("原画直链：接口未返回下载地址")
+            }
+        } catch {
+            failureReasons.append("原画直链：\(error.localizedDescription)")
         }
 
         // 2. Also fetch transcoded streaming tiers via file/v2/play
-        if let playJSON = try? await fetchJSON(
-            urlString: "\(Self.driveBase)/file/v2/play?pr=ucpro&fr=pc",
-            method: "POST",
-            body: ["fid": fileID, "resolutions": "normal,low,high,super,2k,4k", "supports": "fmp4,m3u8"],
-            cookie: cookie
-        ),
-           let data = playJSON["data"] as? [String: Any],
-           let list = data["video_list"] as? [[String: Any]] {
+        do {
+            let playJSON = try await fetchJSON(
+                urlString: "\(Self.driveBase)/file/v2/play?pr=ucpro&fr=pc",
+                method: "POST",
+                body: ["fid": fileID, "resolutions": "normal,low,high,super,2k,4k", "supports": "fmp4,m3u8"],
+                cookie: cookie
+            )
+            try ensureSuccess(playJSON)
+            if let data = playJSON["data"] as? [String: Any],
+               let list = data["video_list"] as? [[String: Any]],
+               !list.isEmpty {
             let labelMap: [String: String] = [
                 "4k": "4K",
                 "2k": "2K",
@@ -451,9 +536,17 @@ actor QuarkClient {
                     height: height
                 ))
             }
+            } else {
+                failureReasons.append("转码播放：接口未返回播放列表")
+            }
+        } catch {
+            failureReasons.append("转码播放：\(error.localizedDescription)")
         }
 
-        guard !resolutions.isEmpty else { throw QuarkError.noPlayableURL }
+        guard !resolutions.isEmpty else {
+            let detail = failureReasons.isEmpty ? "" : "（\(failureReasons.joined(separator: "；"))）"
+            throw QuarkError.apiError(code: -1, message: "未能获取到可用的播放地址\(detail)")
+        } 
 
         if preferHighest {
             let rank: [String: Int] = ["original": 100, "4k": 90, "2k": 80, "super": 70, "high": 60, "normal": 50, "low": 40]
@@ -488,6 +581,7 @@ actor QuarkClient {
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        request.timeoutInterval = method == "GET" ? 15 : 20
         request.setValue(cookie, forHTTPHeaderField: "Cookie")
         request.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
         request.setValue("https://pan.quark.cn", forHTTPHeaderField: "Origin")
@@ -496,19 +590,44 @@ actor QuarkClient {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        do {
-            let (data, response) = try await session.data(for: request)
-            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-                if http.statusCode == 401 || http.statusCode == 403 {
-                    throw QuarkError.apiError(code: http.statusCode, message: "登录状态已失效，请重新登录网盘")
+        // Idempotent GETs retry once on network errors / 5xx; writes
+        // (login, save, delete, playback POSTs) never retry.
+        let maxAttempts = method == "GET" ? 2 : 1
+        var lastError: Error = QuarkError.networkFailure("未知错误")
+        for attempt in 0..<maxAttempts {
+            if attempt > 0 {
+                try await Task.sleep(for: .milliseconds(400))
+            }
+            do {
+                let (data, response) = try await session.data(for: request)
+                if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                    if http.statusCode == 401 || http.statusCode == 403 {
+                        throw QuarkError.apiError(code: http.statusCode, message: "登录状态已失效，请重新登录网盘")
+                    }
+                    if http.statusCode >= 500 {
+                        throw QuarkError.apiError(code: http.statusCode, message: "网盘服务暂时不可用（HTTP \(http.statusCode)）")
+                    }
+                    // Other 4xx: return the body so ensureSuccess can surface
+                    // the API's own message.
+                }
+                return data
+            } catch let error as QuarkError {
+                lastError = error
+                if case let .apiError(code, _) = error, code >= 500, attempt + 1 < maxAttempts {
+                    continue
+                }
+                throw error
+            } catch {
+                lastError = error
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw QuarkError.networkFailure("请求已取消")
+                }
+                if attempt + 1 == maxAttempts {
+                    throw QuarkError.networkFailure(error.localizedDescription)
                 }
             }
-            return data
-        } catch let error as QuarkError {
-            throw error
-        } catch {
-            throw QuarkError.networkFailure(error.localizedDescription)
         }
+        throw lastError 
     }
 
     private func ensureSuccess(_ json: [String: Any]) throws {

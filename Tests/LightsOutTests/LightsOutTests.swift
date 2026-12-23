@@ -514,3 +514,47 @@ struct APIParserTests {
         #expect(UpdateChecker.parseDMGURL(fromExpandedAssetsHTML: html) == "https://github.com/limoest/LightsOut/releases/download/v1.5.0/LightsOut-v1.5.0-arm64.dmg")
     }
 }
+
+@Suite("StableID")
+struct StableIDTests {
+    @Test func `matches known FNV-1a 64 test vectors`() {
+        // FNV 官方测试向量：结果只取决于输入，跨启动 / 跨设备必须一致
+        #expect(StableID.hexDigest("") == "cbf29ce484222325")
+        #expect(StableID.hexDigest("a") == "af63dc4c8601ec8c")
+        #expect(StableID.hexDigest("foobar") == "85944171f73967e8")
+    }
+
+    @Test func `same input always yields same id`() {
+        let path = "/Users/test/Movies/流浪地球2.mkv"
+        #expect(StableID.stableID(prefix: "local-item", value: path)
+            == StableID.stableID(prefix: "local-item", value: path))
+        #expect(StableID.stableID(prefix: "local-item", value: path).hasPrefix("local-item-"))
+    }
+
+    @Test func `different inputs yield different ids`() {
+        #expect(StableID.stableID(prefix: "local-item", value: "/a/movie.mkv")
+            != StableID.stableID(prefix: "local-item", value: "/b/movie.mkv"))
+        #expect(StableID.stableID(prefix: "ps", value: "https://pan.quark.cn/s/aaa")
+            != StableID.stableID(prefix: "ps", value: "https://pan.quark.cn/s/bbb"))
+    }
+
+    @Test func `empty value and empty prefix are handled`() {
+        #expect(StableID.stableID(prefix: "local-item", value: "") == "local-item-cbf29ce484222325")
+        #expect(StableID.stableID(prefix: "", value: "foobar") == "85944171f73967e8")
+    }
+
+    @Test func `components avoid concatenation ambiguity`() {
+        #expect(StableID.stableID(prefix: "ps", components: ["ab", "c"])
+            != StableID.stableID(prefix: "ps", components: ["a", "bc"]))
+        #expect(StableID.stableID(prefix: "ps", components: ["源", "https://example.com"])
+            == StableID.stableID(prefix: "ps", components: ["源", "https://example.com"]))
+    }
+
+    @Test @MainActor func `cookie domain matching uses suffix not substring`() {
+        #expect(WebLoginSessionCleaner.cookieDomain(".quark.cn", matches: "quark.cn"))
+        #expect(WebLoginSessionCleaner.cookieDomain("pan.quark.cn", matches: "quark.cn"))
+        #expect(!WebLoginSessionCleaner.cookieDomain("evilquark.cn", matches: "quark.cn"))
+        #expect(!WebLoginSessionCleaner.cookieDomain("quark.cn.evil.com", matches: "quark.cn"))
+        #expect(!WebLoginSessionCleaner.cookieDomain("pan.quark.cn", matches: ""))
+    }
+}

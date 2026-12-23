@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import ImageIO
 import SwiftUI
 
 @MainActor
@@ -8,11 +9,24 @@ private final class RemoteImageCache {
     static let shared = RemoteImageCache()
     private let cache = NSCache<NSString, NSImage>()
     private let blurredCache = NSCache<NSString, NSImage>()
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    /// Coalesces concurrent downloads of the same URL into a single request.
+    private var inFlight: [String: Task<NSImage?, Never>] = [:]
 
     init() {
         cache.countLimit = 450
+        // Bound memory by decoded pixel cost, not just entry count:
+        // posters/backdrops are downsampled on download, ~256 MB ceiling.
+        cache.totalCostLimit = 256 * 1024 * 1024
         blurredCache.countLimit = 40
+        blurredCache.totalCostLimit = 64 * 1024 * 1024
+    }
+
+    /// Estimated decoded size in bytes (RGBA), used as NSCache cost.
+    private static func cost(of image: NSImage) -> Int {
+        if let rep = image.representations.compactMap({ $0 as? NSBitmapImageRep }).max(by: { $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh }) {
+            return max(1, rep.pixelsWide * rep.pixelsHigh * 4)
+        }
+        return max(1, Int(image.size.width * image.size.height) * 4)
     }
 
     func image(for urlString: String) -> NSImage? {
@@ -20,19 +34,59 @@ private final class RemoteImageCache {
     }
 
     func store(_ image: NSImage, for urlString: String) {
-        cache.setObject(image, forKey: urlString as NSString)
+        cache.setObject(image, forKey: urlString as NSString, cost: Self.cost(of: image))
+    }
+
+    /// Downloads (or returns the cached / already in-flight) image for a URL.
+    /// Network + decode + downsampling happen off the main actor.
+    func fetch(from raw: String) async -> NSImage? {
+        if let hit = image(for: raw) {
+            return hit
+        }
+        if let task = inFlight[raw] {
+            return await task.value
+        }
+        let task = Task<NSImage?, Never>.detached(priority: .utility) {
+            await RemoteImageFetcher.download(from: raw)
+        }
+        inFlight[raw] = task
+        let result = await task.value
+        inFlight[raw] = nil
+        if let result {
+            store(result, for: raw)
+        }
+        return result
+    }
+
+    /// Cache-only lookup for an already-blurred image. Cheap enough for `body`;
+    /// never triggers the blur computation itself.
+    func cachedBlurredImage(key: String, radius: Float = 16) -> NSImage? {
+        blurredCache.object(forKey: "\(key)@blur\(Int(radius))" as NSString)
     }
 
     /// Pre-computes a GPU-accelerated Gaussian-blurred NSImage ONCE and caches it,
     /// eliminating expensive live SwiftUI `.blur()` passes during modal open/close animations.
-    func blurredImage(from source: NSImage, key: String, radius: Float = 16) -> NSImage {
-        let cacheKey = "\(key)@blur\(Int(radius))" as NSString
-        if let hit = blurredCache.object(forKey: cacheKey) {
+    /// The blur itself runs in a detached task so opening a sheet never blocks on it.
+    func blurredImage(from source: NSImage, key: String, radius: Float = 16) async -> NSImage {
+        if let hit = cachedBlurredImage(key: key, radius: radius) {
             return hit
         }
+        let blurred = await Task.detached(priority: .utility) {
+            Self.makeBlurredImage(from: source, radius: radius)
+        }.value
+        guard let blurred else { return source }
+        blurredCache.setObject(
+            blurred,
+            forKey: "\(key)@blur\(Int(radius))" as NSString,
+            cost: Self.cost(of: blurred)
+        )
+        return blurred
+    }
+
+    nonisolated private static func makeBlurredImage(from source: NSImage, radius: Float) -> NSImage? {
         guard let tiff = source.tiffRepresentation,
               let ciInput = CIImage(data: tiff) else {
-            return source
+            return nil
         }
         // Downscale before blur for speed & silky-smooth halo
         let maxSide: CGFloat = 420
@@ -49,13 +103,12 @@ private final class RemoteImageCache {
         sat.inputImage = blur.outputImage?.cropped(to: scaled.extent)
         sat.saturation = 1.24
 
+        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
         guard let output = sat.outputImage,
               let cgImage = ciContext.createCGImage(output, from: scaled.extent) else {
-            return source
+            return nil
         }
-        let result = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        blurredCache.setObject(result, forKey: cacheKey)
-        return result
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 }
 
@@ -67,11 +120,18 @@ struct PreBlurredArtworkView: View {
     var radius: Float = 16
 
     @State private var blurred: NSImage?
+    /// Which URL pair `blurred` belongs to, so a stale image never flashes
+    /// after the artwork changes.
+    @State private var blurredKey: String?
+
+    private var taskKey: String {
+        "\(primaryURL ?? "")|\(fallbackURL ?? "")"
+    }
 
     var body: some View {
         Color.clear
             .overlay {
-                if let display = blurred ?? immediateBlurred {
+                if let display = (blurredKey == taskKey ? blurred : nil) ?? immediateBlurred {
                     Image(nsImage: display)
                         .resizable()
                         .scaledToFill()
@@ -84,37 +144,62 @@ struct PreBlurredArtworkView: View {
                 }
             }
             .clipped()
-            .task(id: "\(primaryURL ?? "")|\(fallbackURL ?? "")") {
+            .task(id: taskKey) {
+                let key = taskKey
+                if blurredKey != key {
+                    blurred = nil
+                    blurredKey = nil
+                }
                 if let hit = immediateBlurred {
                     blurred = hit
+                    blurredKey = key
                     return
                 }
                 for candidate in [primaryURL, fallbackURL].compactMap({ $0 }) where !candidate.isEmpty {
+                    let source: NSImage?
                     if let cached = RemoteImageCache.shared.image(for: candidate) {
-                        blurred = RemoteImageCache.shared.blurredImage(from: cached, key: candidate, radius: radius)
-                        return
+                        source = cached
+                    } else {
+                        source = await RemoteImageFetcher.fetch(from: candidate)
                     }
-                    if let fetched = await RemoteImageFetcher.fetch(from: candidate) {
+                    guard !Task.isCancelled else { return }
+                    if let source {
+                        // Blur runs off the main actor; body only ever reads the cache.
+                        let result = await RemoteImageCache.shared.blurredImage(from: source, key: candidate, radius: radius)
                         guard !Task.isCancelled else { return }
-                        blurred = RemoteImageCache.shared.blurredImage(from: fetched, key: candidate, radius: radius)
+                        blurred = result
+                        blurredKey = key
                         return
                     }
                 }
             }
     }
 
+    /// Cache-only lookup: returns an already-blurred image if one exists,
+    /// without computing anything during `body` evaluation.
     private var immediateBlurred: NSImage? {
         for candidate in [primaryURL, fallbackURL].compactMap({ $0 }) where !candidate.isEmpty {
-            if let cached = RemoteImageCache.shared.image(for: candidate) {
-                return RemoteImageCache.shared.blurredImage(from: cached, key: candidate, radius: radius)
+            if let hit = RemoteImageCache.shared.cachedBlurredImage(key: candidate, radius: radius) {
+                return hit
             }
         }
         return nil
     }
 }
 
+/// Single download path for all remote artwork: cache lookup, in-flight
+/// coalescing and storage live in `RemoteImageCache`; this enum only does
+/// the network fetch + decode + downsampling.
 private enum RemoteImageFetcher {
+    /// Largest decoded dimension kept in memory. Covers full-width backdrops
+    /// on Retina while keeping poster walls from caching full-size originals.
+    private static let maxPixelSize = 1280
+
     static func fetch(from raw: String) async -> NSImage? {
+        await RemoteImageCache.shared.fetch(from: raw)
+    }
+
+    static func download(from raw: String) async -> NSImage? {
         guard let url = URL(string: raw) else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 25
@@ -124,14 +209,25 @@ private enum RemoteImageFetcher {
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
         }
         guard let (data, response) = try? await URLSession.shared.data(for: req),
-              (response as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true,
-              let image = NSImage(data: data) else {
+              (response as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true else {
             return nil
         }
-        await MainActor.run {
-            RemoteImageCache.shared.store(image, for: raw)
+        return downsampledImage(from: data)
+    }
+
+    /// Decodes at display size instead of full resolution, so a w1280 TMDB
+    /// backdrop shown as a small poster doesn't sit in RAM at full size.
+    private static func downsampledImage(from data: Data) -> NSImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         }
-        return image
+        return NSImage(data: data)
     }
 }
 
@@ -141,10 +237,13 @@ struct CachedPosterImage: View {
     let urlString: String
     var fallbackURLString: String? = nil
     @State private var loadedImage: NSImage?
+    /// Which request `loadedImage` belongs to; a previous poster is never
+    /// shown for a new URL, even for one frame.
+    @State private var loadedForURL: String?
 
     var body: some View {
         Group {
-            if let display = loadedImage ?? immediateCachedImage {
+            if let display = (loadedForURL == urlString ? loadedImage : nil) ?? immediateCachedImage {
                 Image(nsImage: display)
                     .resizable()
                     .scaledToFill()
@@ -153,20 +252,28 @@ struct CachedPosterImage: View {
                 Color.clear
             }
         }
-        .task(id: urlString) {
+        .task(id: "\(urlString)|\(fallbackURLString ?? "")") {
+            if loadedForURL != urlString {
+                loadedImage = nil
+                loadedForURL = nil
+            }
             if let cached = RemoteImageCache.shared.image(for: urlString) {
                 loadedImage = cached
+                loadedForURL = urlString
                 return
             }
             if let fb = fallbackURLString, let fbCached = RemoteImageCache.shared.image(for: fb) {
                 loadedImage = fbCached
+                loadedForURL = urlString
             }
-            if let fetched = await fetchImage(from: urlString) {
+            if let fetched = await RemoteImageFetcher.fetch(from: urlString) {
                 guard !Task.isCancelled else { return }
                 loadedImage = fetched
-            } else if let fb = fallbackURLString, fb != urlString, let fetchedFB = await fetchImage(from: fb) {
+                loadedForURL = urlString
+            } else if let fb = fallbackURLString, fb != urlString, let fetchedFB = await RemoteImageFetcher.fetch(from: fb) {
                 guard !Task.isCancelled else { return }
                 loadedImage = fetchedFB
+                loadedForURL = urlString
             }
         }
     }
@@ -179,24 +286,6 @@ struct CachedPosterImage: View {
             return RemoteImageCache.shared.image(for: fb)
         }
         return nil
-    }
-
-    private func fetchImage(from raw: String) async -> NSImage? {
-        guard let url = URL(string: raw) else { return nil }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 25
-        let host = (url.host ?? "").lowercased()
-        if host.contains("doubanio.com") || host.contains("douban.com") {
-            req.setValue("https://movie.douban.com/", forHTTPHeaderField: "Referer")
-            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
-        }
-        guard let (data, response) = try? await URLSession.shared.data(for: req),
-              (response as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true,
-              let image = NSImage(data: data) else {
-            return nil
-        }
-        RemoteImageCache.shared.store(image, for: raw)
-        return image
     }
 }
 

@@ -32,6 +32,10 @@ struct PlayerOverlayView: View {
     @State private var videoBitrateText: String?
     @State private var bufferEmptyObs: NSKeyValueObservation?
     @State private var bufferKeepUpObs: NSKeyValueObservation?
+    /// Incremented on every loadCurrentResolution call. Async callbacks from a
+    /// superseded player item compare against this and ignore themselves, so a
+    /// queued readyToPlay/failed from an old resolution can't hijack the new one.
+    @State private var loadGeneration: Int = 0
     @State private var activeDanmakuSource: (name: String, serverURL: String, appID: String, appSecret: String)?
     @FocusState private var isPlayerFocused: Bool
 
@@ -239,6 +243,14 @@ struct PlayerOverlayView: View {
         }
         .onDisappear {
             teardown()
+        }
+        // Auto-advance: only react when the item that finished is still the
+        // player's current item (a stale item finishing after a switch is ignored).
+        // SwiftUI owns this subscription, so it is removed with the view.
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { notification in
+            guard let endedItem = notification.object as? AVPlayerItem,
+                  endedItem === player.currentItem else { return }
+            handlePlaybackEnded()
         }
         .task(id: isBuffering) {
             guard isBuffering else { return }
@@ -598,15 +610,24 @@ struct PlayerOverlayView: View {
                                 Text(anime.title)
                                     .font(.system(size: 13.5, weight: .semibold))
                                 if !anime.episodes.isEmpty {
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        HStack(spacing: 6) {
-                                            ForEach(anime.episodes.prefix(24)) { ep in
-                                                Button(ep.title) {
-                                                    Task { await loadDanmaku(episodeID: ep.id, title: "\(anime.title) \(ep.title)") }
-                                                }
-                                                .buttonStyle(.bordered)
-                                                .controlSize(.small)
+                                    // Full episode list (no 24-episode cap); the outer
+                                    // ScrollView scrolls it and LazyVGrid keeps long
+                                    // series cheap to render.
+                                    LazyVGrid(
+                                        columns: [GridItem(.adaptive(minimum: 64, maximum: 140), spacing: 6)],
+                                        alignment: .leading,
+                                        spacing: 6
+                                    ) {
+                                        ForEach(anime.episodes) { ep in
+                                            Button {
+                                                Task { await loadDanmaku(episodeID: ep.id, title: "\(anime.title) \(ep.title)") }
+                                            } label: {
+                                                Text(ep.title)
+                                                    .lineLimit(1)
+                                                    .frame(maxWidth: .infinity)
                                             }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
                                         }
                                     }
                                 } else {
@@ -830,6 +851,8 @@ struct PlayerOverlayView: View {
     // MARK: - Playback Actions
 
     private func loadCurrentResolution(startAt: Double) {
+        loadGeneration += 1
+        let generation = loadGeneration
         playbackError = nil
         isBuffering = true
         downloadSpeedBytesPerSec = 0
@@ -859,6 +882,10 @@ struct PlayerOverlayView: View {
 
         statusObservation = item.observe(\.status, options: [.new]) { observed, _ in
             Task { @MainActor in
+                // Ignore callbacks queued by an item that has since been replaced
+                // (rapid quality/episode switching), otherwise a stale readyToPlay
+                // or failed could restart or auto-switch away from the new item.
+                guard generation == loadGeneration, observed === player.currentItem else { return }
                 switch observed.status {
                 case .readyToPlay:
                     isBuffering = false
@@ -867,6 +894,7 @@ struct PlayerOverlayView: View {
                     samplePlaybackStats(for: observed)
                     if startAt > 2 {
                         await player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
+                        guard generation == loadGeneration, observed === player.currentItem else { return }
                     }
                     player.play()
                     player.rate = playbackRate
@@ -890,6 +918,7 @@ struct PlayerOverlayView: View {
 
         bufferEmptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { observed, _ in
             Task { @MainActor in
+                guard generation == loadGeneration, observed === player.currentItem else { return }
                 if observed.isPlaybackBufferEmpty && observed.status == .readyToPlay {
                     isBuffering = true
                 }
@@ -897,6 +926,7 @@ struct PlayerOverlayView: View {
         }
         bufferKeepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { observed, _ in
             Task { @MainActor in
+                guard generation == loadGeneration, observed === player.currentItem else { return }
                 if observed.isPlaybackLikelyToKeepUp {
                     isBuffering = false
                 }
@@ -952,6 +982,21 @@ struct PlayerOverlayView: View {
         timeAnchorDate = .now
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         revealControls()
+    }
+
+    /// Called when the current item plays to the end. In episode mode this
+    /// auto-advances to the next episode (switchToEpisode saves progress for
+    /// the finished one first); otherwise it just settles into a paused state.
+    private func handlePlaybackEnded() {
+        if let idx = currentEpisodeIndex, idx + 1 < episodeList.count {
+            guard !isSwitchingEpisode else { return }
+            Task { await switchToEpisode(episodeList[idx + 1]) }
+        } else {
+            saveProgress()
+            isPlaying = false
+            isBuffering = false
+            revealControls()
+        }
     }
 
     private func switchToEpisode(_ nextEpisode: MediaEpisode) async {
@@ -1112,7 +1157,8 @@ struct PlayerOverlayView: View {
         }
         let outcome = ExternalPlayerLauncher.open(
             urlString: urlStr,
-            preferredAppPath: store.settings.externalPlayerAppPath
+            preferredAppPath: store.settings.externalPlayerAppPath,
+            headers: session.currentResolution?.headers ?? [:]
         )
         switch outcome {
         case let .success(appName):
@@ -1167,6 +1213,9 @@ struct PlayerOverlayView: View {
     }
 
     private func teardown() {
+        // Invalidate any already-queued item callbacks so they can't restart
+        // playback after the player has been closed.
+        loadGeneration += 1
         hideTask?.cancel()
         statusObservation?.invalidate()
         statusObservation = nil

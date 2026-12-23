@@ -88,7 +88,21 @@ struct TrackingView: View {
     }
 
     var body: some View {
-        ScrollView {
+        // Compute only the visible category's sorted list, once per render.
+        // Previously tabCount(for:) sorted every category on every body
+        // evaluation, and the watching/favorites/history lists were each
+        // re-sorted several times within a single pass.
+        let counts = tabCounts
+        let currentDoubanEntries: [DoubanEntry] = switch filter {
+        case .wish: doubanWishEntries
+        case .watching: doubanWatchingEntries
+        case .watched: doubanWatchedEntries
+        case .favorites, .history: []
+        }
+        let currentWatchingRecords = filter == .watching ? localWatchingRecords : []
+        let currentFavorites = filter == .favorites ? sortedFavorites : []
+        let currentHistory = filter == .history ? sortedHistory : []
+        return ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 // Header
                 HStack(alignment: .center) {
@@ -148,7 +162,7 @@ struct TrackingView: View {
                     HStack(spacing: 4) {
                         ForEach(Filter.allCases) { option in
                             let isActive = filter == option
-                            let badgeCount = tabCount(for: option)
+                            let badgeCount = counts[option]
                             Button {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                                     filter = option
@@ -227,47 +241,47 @@ struct TrackingView: View {
                     switch filter {
                 case .wish:
                     doubanGrid(
-                        entries: doubanWishEntries,
+                        entries: currentDoubanEntries,
                         emptyTitle: "还没有同步豆瓣「想看」",
                         emptyMessage: "点击右上角「登录豆瓣」或前往「我的」填写豆瓣 ID，即可同步你的全部想看片单；点海报可一键搜索网盘资源。"
                     )
 
                 case .watching:
-                    if localWatchingRecords.isEmpty && doubanWatchingEntries.isEmpty {
+                    if currentWatchingRecords.isEmpty && currentDoubanEntries.isEmpty {
                         emptyState(icon: "play.tv", title: "还没有正在看的影片", message: "打开任意影片开始播放，或同步豆瓣「在看」记录，都会出现在这里。")
                     } else {
                         VStack(alignment: .leading, spacing: 22) {
-                            if !localWatchingRecords.isEmpty {
+                            if !currentWatchingRecords.isEmpty {
                                 Text("播放进度")
                                     .font(.system(size: 15, weight: .bold))
                                     .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                                historyList(localWatchingRecords)
+                                historyList(currentWatchingRecords)
                             }
-                            if !doubanWatchingEntries.isEmpty {
+                            if !currentDoubanEntries.isEmpty {
                                 Text("豆瓣在看")
                                     .font(.system(size: 15, weight: .bold))
                                     .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                                doubanPosterGrid(doubanWatchingEntries)
+                                doubanPosterGrid(currentDoubanEntries)
                             }
                         }
                     }
 
                 case .watched:
                     doubanGrid(
-                        entries: doubanWatchedEntries,
+                        entries: currentDoubanEntries,
                         emptyTitle: "还没有同步豆瓣「看过」",
                         emptyMessage: "点击右上角「同步豆瓣」即可拉取你标记过「看过」的全部电影与剧集。"
                     )
 
                 case .favorites:
-                    if sortedFavorites.isEmpty {
+                    if currentFavorites.isEmpty {
                         emptyState(icon: "bookmark", title: "收藏清单还是空的", message: "在首页或详情页点击「追剧」，就能把想看的片子先收起来。")
                     } else {
                         LazyVGrid(
                             columns: [GridItem(.adaptive(minimum: 166, maximum: 205), spacing: 18)],
                             spacing: 22
                         ) {
-                            ForEach(sortedFavorites) { item in
+                            ForEach(currentFavorites) { item in
                                 PosterCard(item: item) {
                                     withAnimation(.easeInOut(duration: 0.26)) {
                                         store.selectedMediaDetail = item
@@ -278,10 +292,10 @@ struct TrackingView: View {
                     }
 
                 case .history:
-                    if sortedHistory.isEmpty {
+                    if currentHistory.isEmpty {
                         emptyState(icon: "clock", title: "暂无观看历史", message: "看过的剧集和电影会按时间倒序排列在这里。")
                     } else {
-                        historyList(sortedHistory)
+                        historyList(currentHistory)
                     }
                 }
                 }
@@ -294,14 +308,30 @@ struct TrackingView: View {
         }
     }
 
-    private func tabCount(for option: Filter) -> Int? {
-        switch option {
-        case .wish: doubanWishEntries.count
-        case .watching: localWatchingRecords.count + doubanWatchingEntries.count
-        case .watched: doubanWatchedEntries.count
-        case .favorites: store.favorites.count
-        case .history: nil
+    /// Badge counts in a single pass over the entries — no sorting,
+    /// no per-tab re-filtering. History intentionally has no badge.
+    private var tabCounts: [Filter: Int] {
+        var wish = 0
+        var watching = 0
+        var watched = 0
+        for entry in store.doubanEntries {
+            switch entry.status {
+            case .wish: wish += 1
+            case .watching: watching += 1
+            case .watched: watched += 1
+            default: break
+            }
         }
+        var localWatching = 0
+        for record in store.watchHistory where record.progress < 0.96 {
+            localWatching += 1
+        }
+        return [
+            .wish: wish,
+            .watching: watching + localWatching,
+            .watched: watched,
+            .favorites: store.favorites.count
+        ]
     }
 
     private var effectiveSortOption: SortOption {

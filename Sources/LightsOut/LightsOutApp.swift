@@ -59,9 +59,9 @@ struct LightsOutApp: App {
         let fileName = url.lastPathComponent
         let parsed = TitleParser.parse(fileName)
         let res = PlayableResolution(id: "local", label: "本地文件", url: url.absoluteString, headers: [:])
-        let ep = MediaEpisode(id: "local-\(url.path.hashValue)", index: parsed.episode ?? 1, title: fileName, streamURL: url.absoluteString)
+        let ep = MediaEpisode(id: StableID.stableID(prefix: "local", value: url.path), index: parsed.episode ?? 1, title: fileName, streamURL: url.absoluteString)
         let line = MediaSourceLine(
-            id: "local-line-\(url.path.hashValue)",
+            id: StableID.stableID(prefix: "local-line", value: url.path),
             title: fileName,
             sourceName: "本地视频",
             provider: .other,
@@ -74,7 +74,7 @@ struct LightsOutApp: App {
             episodes: [ep]
         )
         let item = MediaItem(
-            id: "local-item-\(url.path.hashValue)",
+            id: StableID.stableID(prefix: "local-item", value: url.path),
             title: parsed.cleanTitle,
             subtitle: fileName,
             year: parsed.year,
@@ -84,7 +84,7 @@ struct LightsOutApp: App {
             genres: [],
             qualityTags: parsed.qualityTags,
             sourceLines: [line],
-            paletteSeed: PaletteSeed.cinemaPresets[abs(fileName.hashValue) % PaletteSeed.cinemaPresets.count]
+            paletteSeed: PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(fileName) % UInt64(PaletteSeed.cinemaPresets.count))]
         )
         let resume = store.resumePosition(for: item.id, episodeID: ep.id)
         withAnimation(.easeInOut(duration: 0.26)) {

@@ -11,12 +11,20 @@ struct MediaDetailSheet: View {
     @State private var parsedEpisodesByLine: [String: [MediaEpisode]] = [:]
     @State private var shareTokensByLine: [String: (pwdID: String, stoken: String)] = [:]
     @State private var isParsingLine: Bool = false
+    /// Incremented whenever a line parse starts or the user switches lines.
+    /// A parse that finishes after being superseded may still cache its
+    /// episodes under its own line id, but must not auto-play or touch the
+    /// visible state of the line the user has since selected.
+    @State private var parseGeneration: Int = 0
     @State private var isStartingPlay: Bool = false
     @State private var isScraping: Bool = false
     @State private var isLoadingDoubanDetail: Bool = false
     @State private var doubanMetaLine: String?
     @State private var doubanComment: String?
     @State private var statusError: String?
+    /// Line ids whose share listing hit the parse cap, so the episode
+    /// list may be incomplete and should say so quietly.
+    @State private var truncatedLineIDs: Set<String> = []
     @State private var measuredContentHeight: CGFloat?
 
     private let maxCardHeight: CGFloat = 620
@@ -422,6 +430,10 @@ struct MediaDetailSheet: View {
                         ForEach(item.sourceLines) { line in
                             let active = activeLine?.id == line.id
                             Button {
+                                // Supersede any in-flight parse of the previous line so
+                                // its result can't auto-play or overwrite this line's state.
+                                parseGeneration += 1
+                                isParsingLine = false
                                 selectedLineID = line.id
                                 statusError = nil
                                 if parsedEpisodesByLine[line.id] == nil && line.episodes.isEmpty && line.shareURL != nil {
@@ -458,6 +470,7 @@ struct MediaDetailSheet: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .disabled(isStartingPlay)
                         }
                     }
                 }
@@ -472,6 +485,12 @@ struct MediaDetailSheet: View {
                 Text("选集（\(activeEpisodes.count)）")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.white)
+
+                if let line = activeLine, truncatedLineIDs.contains(line.id) {
+                    Label("内容较多，可能未全部显示", systemImage: "info.circle")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 260), spacing: 10)], spacing: 10) {
                     ForEach(activeEpisodes) { ep in
@@ -504,6 +523,10 @@ struct MediaDetailSheet: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        // Prevent double-taps from starting concurrent transfers
+                        // that race to set the active playback session.
+                        .disabled(isStartingPlay || isParsingLine)
+                        .opacity(isStartingPlay || isParsingLine ? 0.55 : 1)
                     }
                 }
             }
@@ -645,9 +668,15 @@ struct MediaDetailSheet: View {
             store.isQuarkLoginPresented = true
             return
         }
+        parseGeneration += 1
+        let generation = parseGeneration
         isParsingLine = true
         statusError = nil
-        defer { isParsingLine = false }
+        defer {
+            // Only the current parse may clear the spinner; a superseded one
+            // finishing late must not hide a newer parse's progress.
+            if generation == parseGeneration { isParsingLine = false }
+        }
         do {
             let listing = try await QuarkClient.shared.parseShare(urlString: shareURL, passcode: line.passcode, cookie: cookie)
             let episodes = listing.files.enumerated().map { idx, file in
@@ -661,17 +690,32 @@ struct MediaDetailSheet: View {
                     sizeBytes: file.sizeBytes
                 )
             }
+            // Keyed by line id, so caching is safe even if the user has moved on.
             parsedEpisodesByLine[line.id] = episodes
             shareTokensByLine[line.id] = (listing.pwdID, listing.stoken)
+            if listing.truncated {
+                truncatedLineIDs.insert(line.id)
+            } else {
+                truncatedLineIDs.remove(line.id)
+            }
+            guard generation == parseGeneration,
+                  selectedLineID == nil || selectedLineID == line.id else { return }
             if autoPlayFirst, let first = episodes.first {
                 await playEpisode(first)
             }
         } catch {
+            guard generation == parseGeneration,
+                  selectedLineID == nil || selectedLineID == line.id else { return }
             statusError = error.localizedDescription
         }
     }
 
     private func playEpisode(_ ep: MediaEpisode) async {
+        // Re-entry guard: a second tap while a transfer is in flight must not
+        // start a concurrent save/playback race (buttons are also disabled).
+        guard !isStartingPlay else { return }
+        isStartingPlay = true
+        defer { isStartingPlay = false }
         statusError = nil
 
         // Direct HTTP/HLS stream from CMS source
@@ -702,9 +746,6 @@ struct MediaDetailSheet: View {
             return
         }
 
-        isStartingPlay = true
-        defer { isStartingPlay = false }
-
         do {
             var targetFileID: String
             var tempSavedIDs: [String] = []
@@ -718,6 +759,11 @@ struct MediaDetailSheet: View {
                     let listing = try await QuarkClient.shared.parseShare(urlString: shareURL, passcode: line.passcode, cookie: cookie)
                     resolvedTokenInfo = (listing.pwdID, listing.stoken)
                     shareTokensByLine[line.id] = resolvedTokenInfo
+                    if listing.truncated {
+                        truncatedLineIDs.insert(line.id)
+                    } else {
+                        truncatedLineIDs.remove(line.id)
+                    }
                 }
                 guard let tokenInfo = resolvedTokenInfo else {
                     throw QuarkError.invalidShareLink
@@ -740,6 +786,9 @@ struct MediaDetailSheet: View {
             } else if let fid = ep.fileId {
                 targetFileID = fid
             } else {
+                // Release the re-entry guard first: parseSelectedLine auto-plays
+                // by calling playEpisode again, which would otherwise be blocked.
+                isStartingPlay = false
                 await parseSelectedLine(autoPlayFirst: true)
                 return
             }

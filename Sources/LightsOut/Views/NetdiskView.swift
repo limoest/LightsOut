@@ -17,6 +17,14 @@ struct NetdiskView: View {
     @State private var searchText: String = ""
     @State private var isGridView: Bool = false
     @State private var isCleaningTemp: Bool = false
+    /// Bumped on every directory load / drive search; only the latest
+    /// request may publish results, so fast folder switching can't be
+    /// overwritten by a slower earlier request.
+    @State private var loadGeneration: Int = 0
+    /// Cached per-provider login state so `body` doesn't re-read the
+    /// secrets file on every render. Refreshed on appear, provider
+    /// switch, login-sheet dismissal and logout.
+    @State private var driveLoginCache: [String: Bool] = [:]
 
     private var currentDirID: String {
         breadcrumbs.last?.id ?? "0"
@@ -40,10 +48,28 @@ struct NetdiskView: View {
         .animation(LightsOutMotion.fluid, value: activeProvider)
         .animation(LightsOutMotion.fluid, value: isGridView)
         .task(id: "\(store.hasQuarkCookie)-\(activeProvider.rawValue)") {
+            refreshDriveLoginCache()
             if activeProvider == .quark && store.hasQuarkCookie {
                 await loadDirectory(id: currentDirID)
             }
         }
+        .onAppear {
+            refreshDriveLoginCache()
+        }
+        .onChange(of: store.driveLoginProvider) { _, newValue in
+            // Login sheet dismissed: re-read login state once.
+            if newValue == nil {
+                refreshDriveLoginCache()
+            }
+        }
+    }
+
+    private func refreshDriveLoginCache() {
+        var cache: [String: Bool] = [:]
+        for provider in CloudDriveProvider.supportedDrives {
+            cache[provider.rawValue] = store.hasCookie(for: provider)
+        }
+        driveLoginCache = cache
     }
 
     private var driveSwitcherMenu: some View {
@@ -82,7 +108,9 @@ struct NetdiskView: View {
     }
 
     private func otherDriveView(_ provider: CloudDriveProvider) -> some View {
-        let loggedIn = store.hasCookie(for: provider)
+        // Cached state; the fallback only covers the very first frame
+        // before refreshDriveLoginCache() has run.
+        let loggedIn = driveLoginCache[provider.rawValue] ?? store.hasCookie(for: provider)
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text("我的网盘")
@@ -149,6 +177,7 @@ struct NetdiskView: View {
                     if loggedIn {
                         Button("退出") {
                             store.clearDriveSession(for: provider)
+                            driveLoginCache[provider.rawValue] = false
                         }
                         .buttonStyle(.bordered)
                         .tint(.red)
@@ -542,11 +571,17 @@ struct NetdiskView: View {
 
     private func loadDirectory(id: String) async {
         guard let cookie = store.quarkCookie, !cookie.isEmpty else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
         errorMessage = nil
         do {
-            files = try await QuarkClient.shared.listFiles(parentID: id, cookie: cookie)
+            let loaded = try await QuarkClient.shared.listFiles(parentID: id, cookie: cookie)
+            // A newer load/search superseded this one: drop the stale result.
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            files = loaded
         } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
         isLoading = false
@@ -559,17 +594,23 @@ struct NetdiskView: View {
             return
         }
         guard let cookie = store.quarkCookie, !cookie.isEmpty else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
         errorMessage = nil
         do {
-            files = try await QuarkClient.shared.searchOwnFiles(keyword: kw, cookie: cookie)
+            let loaded = try await QuarkClient.shared.searchOwnFiles(keyword: kw, cookie: cookie)
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            files = loaded
         } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
         isLoading = false
     }
 
     private func playDriveFile(_ file: NetdiskFile) async {
+        guard !isResolvingPlay else { return }
         guard let cookie = store.quarkCookie, !cookie.isEmpty else {
             store.isQuarkLoginPresented = true
             return
@@ -617,7 +658,7 @@ struct NetdiskView: View {
                 posterURL: file.thumbnailURL,
                 backdropURL: file.thumbnailURL,
                 sourceLines: [driveLine],
-                paletteSeed: PaletteSeed.cinemaPresets[abs(file.id.hashValue) % PaletteSeed.cinemaPresets.count]
+                paletteSeed: PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(file.id) % UInt64(PaletteSeed.cinemaPresets.count))]
             )
             let resume = store.resumePosition(for: item.id, episodeID: episode.id)
             withAnimation(.easeInOut(duration: 0.26)) {

@@ -33,12 +33,16 @@ private enum SearchSourceError: LocalizedError {
     case authRequired
     case authFailed(String)
     case httpError(Int)
+    case timedOut
+    case invalidResponse
 
     var errorDescription: String? {
         switch self {
         case .authRequired: "该搜索源已开启认证，请在编辑里填入「账号:密码」或 Token"
         case let .authFailed(msg): "搜索源认证失败：\(msg)"
         case let .httpError(code): "搜索源返回错误（HTTP \(code)）"
+        case .timedOut: "搜索源响应超时（已跳过）"
+        case .invalidResponse: "搜索源返回内容无法识别（接口可能已失效）"
         }
     }
 }
@@ -68,7 +72,7 @@ nonisolated struct SearchAggregator {
             for source in active {
                 group.addTask {
                     do {
-                        let items = try await search(keyword: keyword, source: source, onlyQuark: onlyQuark)
+                        let items = try await searchWithDeadline(keyword: keyword, source: source, onlyQuark: onlyQuark)
                         return (source.name, .success(items))
                     } catch {
                         return (source.name, .failure(error))
@@ -109,6 +113,62 @@ nonisolated struct SearchAggregator {
         case .cmsJSON:
             return try await searchCMS(keyword: keyword, source: source, onlyQuark: onlyQuark)
         }
+    }
+
+    /// Single-source deadline so one slow source cannot hold up the whole
+    /// search page. The timed-out source is reported in `searchAll`'s errors
+    /// (named, with a timeout message) while other sources' results return
+    /// normally. Kept at 10s: PanSou may need a login round-trip first.
+    private func searchWithDeadline(keyword: String, source: SearchSourceConfig, onlyQuark: Bool) async throws -> [NetdiskResult] {
+        try await withThrowingTaskGroup(of: [NetdiskResult].self) { group in
+            group.addTask {
+                try await search(keyword: keyword, source: source, onlyQuark: onlyQuark)
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(10))
+                throw SearchSourceError.timedOut
+            }
+            guard let first = try await group.next() else {
+                throw SearchSourceError.invalidResponse
+            }
+            group.cancelAll()
+            return first
+        }
+    }
+
+    /// GET helper: validates HTTP status and retries once on network
+    /// errors / 5xx. Only used for idempotent GETs, never for login or
+    /// other write operations.
+    private func getDataWithRetry(_ request: URLRequest) async throws -> Data {
+        var lastError: Error = SearchSourceError.invalidResponse
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                try await Task.sleep(for: .milliseconds(350))
+            }
+            do {
+                let (data, response) = try await session.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw SearchSourceError.httpError(http.statusCode)
+                }
+                return data
+            } catch let error as SearchSourceError {
+                lastError = error
+                // Only 5xx is worth a retry; 4xx will fail the same way.
+                if case let .httpError(code) = error, code >= 500, attempt == 0 {
+                    continue
+                }
+                throw error
+            } catch {
+                lastError = error
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw error
+                }
+                if attempt == 1 {
+                    throw error
+                }
+            }
+        }
+        throw lastError
     }
 
     func testSource(_ source: SearchSourceConfig) async -> (ok: Bool, latencyMs: Int, message: String) {
@@ -263,6 +323,7 @@ nonisolated struct SearchAggregator {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let bearerToken {
             request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
@@ -289,6 +350,9 @@ nonisolated struct SearchAggregator {
                 return try await searchPanSouGET(endpoint: endpoint, keyword: keyword, source: source, bearerToken: bearerToken, onlyQuark: onlyQuark)
             }
         }
+        guard (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
+            throw SearchSourceError.invalidResponse
+        }
         return Self.parsePanSouResponse(data: data, sourceName: source.name, onlyQuark: onlyQuark || source.onlyQuark)
     }
 
@@ -307,19 +371,20 @@ nonisolated struct SearchAggregator {
         comps.queryItems = items
         guard let url = comps.url else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
+        req.timeoutInterval = 10
         if let bearerToken {
             req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: req)
-        if let http = response as? HTTPURLResponse {
-            if http.statusCode == 401 {
-                throw source.authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? SearchSourceError.authRequired
-                    : SearchSourceError.authFailed("令牌或账号密码无效")
-            }
-            if http.statusCode >= 400 {
-                throw SearchSourceError.httpError(http.statusCode)
-            }
+        let data: Data
+        do {
+            data = try await getDataWithRetry(req)
+        } catch SearchSourceError.httpError(401) {
+            throw source.authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? SearchSourceError.authRequired
+                : SearchSourceError.authFailed("令牌或账号密码无效")
+        }
+        guard (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
+            throw SearchSourceError.invalidResponse
         }
         return Self.parsePanSouResponse(data: data, sourceName: source.name, onlyQuark: onlyQuark || source.onlyQuark)
     }
@@ -397,7 +462,10 @@ nonisolated struct SearchAggregator {
             let itemSource = (dict["source"] as? String)?.nonEmpty ?? sourceName
 
             results.append(NetdiskResult(
-                id: "ps-\(sourceName)-\(idx)-\(url.hashValue)",
+                // StableID instead of hashValue: hashValue is randomized per
+                // launch, so the same result would get a new ID every time
+                // the app restarts (breaking history/favorite matching).
+                id: StableID.stableID(prefix: "ps-\(sourceName)-\(idx)", value: url),
                 title: rawTitle,
                 cleanTitle: parsed.cleanTitle,
                 shareURL: url,
@@ -431,10 +499,18 @@ nonisolated struct SearchAggregator {
         guard let url = comps.url else { throw URLError(.badURL) }
 
         var req = URLRequest(url: url)
+        req.timeoutInterval = 10
         if !source.authToken.isEmpty {
             req.setValue("Bearer \(source.authToken)", forHTTPHeaderField: "Authorization")
         }
-        let (data, _) = try await session.data(for: req)
+        // Status-checked + one retry on network error / 5xx, so a dead CMS
+        // source surfaces in searchAll's errors instead of looking like
+        // "no results".
+        let data = try await getDataWithRetry(req)
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              root["list"] is [[String: Any]] else {
+            throw SearchSourceError.invalidResponse
+        }
         return Self.parseCMSResponse(data: data, sourceName: source.name, onlyQuark: onlyQuark || source.onlyQuark)
     }
 
@@ -503,7 +579,11 @@ nonisolated struct SearchAggregator {
             }
 
             let parsed = TitleParser.parse("\(vodName) \(remarks ?? "")")
-            let vodID = (entry["vod_id"]).map { "\($0)" } ?? UUID().uuidString
+            // Deterministic fallback when the source gives no vod_id:
+            // a random UUID would make the same result a new ID on
+            // every search, breaking history/favorite matching.
+            let vodID = (entry["vod_id"]).map { "\($0)" }
+                ?? StableID.stableID(prefix: "", components: [sourceName, vodName, playURLRaw])
 
             results.append(NetdiskResult(
                 id: "cms-\(sourceName)-\(vodID)",

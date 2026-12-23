@@ -13,6 +13,10 @@ struct SpotlightSearchOverlay: View {
     @State private var selectedSourceID: UUID? = nil
     @State private var hasSearched: Bool = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var parseTask: Task<Void, Never>?
+    /// Bumped whenever a share parse is superseded or cancelled, so a stale
+    /// parse can never pop the detail sheet after the user moved on.
+    @State private var parseGeneration: Int = 0
     @FocusState private var isFieldFocused: Bool
 
     private let filters = ["全部", "夸克", "4K", "HDR", "杜比", "原画"]
@@ -71,6 +75,7 @@ struct SpotlightSearchOverlay: View {
                     if !query.isEmpty {
                         Button {
                             searchTask?.cancel()
+                            cancelParse()
                             isSearching = false
                             query = ""
                             results = []
@@ -164,6 +169,7 @@ struct SpotlightSearchOverlay: View {
                             .background(CloudDriveProvider.quark.accentColor, in: .capsule)
                         }
                         .buttonStyle(.plain)
+                        .disabled(isParsingShare)
                     }
                     .padding(14)
                     .background(CloudDriveProvider.quark.accentColor.opacity(scheme == .dark ? 0.14 : 0.08))
@@ -361,6 +367,12 @@ struct SpotlightSearchOverlay: View {
             dismiss()
             return .handled
         }
+        .onDisappear {
+            // Covers dismissal paths that bypass dismiss() (e.g. tapping outside):
+            // nothing may pop up after the overlay is gone.
+            searchTask?.cancel()
+            cancelParse()
+        }
     }
 
     private var searchErrorBanner: some View {
@@ -488,6 +500,7 @@ struct SpotlightSearchOverlay: View {
 
         store.addRecentSearch(trimmed)
         searchTask?.cancel()
+        cancelParse()
         isSearching = true
         hasSearched = true
         searchErrors = []
@@ -531,16 +544,29 @@ struct SpotlightSearchOverlay: View {
         .buttonStyle(.plain)
     }
 
+    /// Invalidates any in-flight share parse: its result must not touch UI state.
+    private func cancelParse() {
+        parseGeneration += 1
+        parseTask?.cancel()
+        parseTask = nil
+        isParsingShare = false
+    }
+
     private func parsePastedShare(_ urlString: String, passcode: String?) {
+        // Ignore repeat taps / Enter while a parse is already running.
+        guard !isParsingShare else { return }
         guard let cookie = store.quarkCookie, !cookie.isEmpty else {
             store.showToast("请先登录网盘账号后再解析分享链接", isError: true)
             store.isQuarkLoginPresented = true
             return
         }
         isParsingShare = true
-        Task {
+        parseGeneration += 1
+        let generation = parseGeneration
+        parseTask = Task {
             do {
                 let listing = try await QuarkClient.shared.parseShare(urlString: urlString, passcode: passcode, cookie: cookie)
+                guard !Task.isCancelled else { return }
                 let parsed = TitleParser.parse(listing.title)
                 let episodes = listing.files.enumerated().map { idx, file in
                     MediaEpisode(
@@ -590,18 +616,27 @@ struct SpotlightSearchOverlay: View {
                     backdropURL: scraped?.backdropURL,
                     tmdbID: scraped?.tmdbID,
                     sourceLines: [line],
-                    paletteSeed: PaletteSeed.cinemaPresets[abs(listing.pwdID.hashValue) % PaletteSeed.cinemaPresets.count]
+                    paletteSeed: PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(listing.pwdID) % UInt64(PaletteSeed.cinemaPresets.count))]
                 )
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    // Superseded or dismissed while parsing: drop the result.
+                    guard generation == parseGeneration else { return }
                     isParsingShare = false
+                    parseTask = nil
                     withAnimation(.easeInOut(duration: 0.26)) {
                         store.isSearchPresented = false
                         store.selectedMediaDetail = item
                     }
+                    if listing.truncated {
+                        store.showToast("分享内容较多，可能未全部显示")
+                    }
                 }
             } catch {
                 await MainActor.run {
+                    guard generation == parseGeneration else { return }
                     isParsingShare = false
+                    parseTask = nil
                     store.showToast(error.localizedDescription, isError: true)
                 }
             }
@@ -609,6 +644,7 @@ struct SpotlightSearchOverlay: View {
     }
 
     private func openResult(_ result: NetdiskResult) {
+        cancelParse()
         let grouped = results.filter { $0.cleanTitle.caseInsensitiveCompare(result.cleanTitle) == .orderedSame }
         let lines = (grouped.isEmpty ? [result] : grouped).map { res in
             MediaSourceLine(
@@ -638,7 +674,7 @@ struct SpotlightSearchOverlay: View {
             posterURL: result.posterURL,
             backdropURL: result.posterURL,
             sourceLines: lines,
-            paletteSeed: PaletteSeed.cinemaPresets[abs(result.cleanTitle.hashValue) % PaletteSeed.cinemaPresets.count]
+            paletteSeed: PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(result.cleanTitle) % UInt64(PaletteSeed.cinemaPresets.count))]
         )
         withAnimation(.easeInOut(duration: 0.26)) {
             store.isSearchPresented = false
@@ -648,6 +684,7 @@ struct SpotlightSearchOverlay: View {
 
     private func dismiss() {
         searchTask?.cancel()
+        cancelParse()
         withAnimation(.easeInOut(duration: 0.26)) {
             store.isSearchPresented = false
         }

@@ -269,7 +269,9 @@ nonisolated struct DoubanService {
             overviewParts.append("来自豆瓣「\(itemStatus.displayName)」，点击「搜索网盘资源」即可查找高清片源。")
 
             let genres = (subject["genres"] as? [String]) ?? []
-            let palette = PaletteSeed.cinemaPresets[abs(rawID.hashValue) % PaletteSeed.cinemaPresets.count]
+            // Stable FNV-1a instead of hashValue (randomized per launch),
+            // so the same subject keeps the same palette across restarts.
+            let palette = PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(rawID) % UInt64(PaletteSeed.cinemaPresets.count))]
 
             let mediaItem = MediaItem(
                 id: "douban-\(rawID)",
@@ -351,7 +353,7 @@ nonisolated struct DoubanService {
                 backdropURL: img,
                 sourceLines: [],
                 isDemo: false,
-                paletteSeed: PaletteSeed.cinemaPresets[abs(rawID.hashValue) % PaletteSeed.cinemaPresets.count]
+                paletteSeed: PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(rawID) % UInt64(PaletteSeed.cinemaPresets.count))]
             )
             entries.append(DoubanEntry(status: status, item: item))
         }
@@ -409,7 +411,7 @@ nonisolated struct DoubanService {
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n\n")
 
-            let palette = PaletteSeed.cinemaPresets[abs(rawID.hashValue) % PaletteSeed.cinemaPresets.count]
+            let palette = PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(rawID) % UInt64(PaletteSeed.cinemaPresets.count))]
 
             return MediaItem(
                 id: "douban-hot-\(isTV ? "tv" : "movie")-\(rawID)",

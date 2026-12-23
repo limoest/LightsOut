@@ -7,7 +7,7 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT_DIR/Resources/Info.plist")"
 ARCH="$(uname -m)"
-DMG_NAME="关灯-v${VERSION}-${ARCH}.dmg"
+DMG_NAME="LightsOut-v${VERSION}-${ARCH}.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 STAGING_DIR="$ROOT_DIR/.build/dmg-staging"
 

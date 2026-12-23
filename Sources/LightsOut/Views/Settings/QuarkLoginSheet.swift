@@ -73,10 +73,20 @@ struct QuarkLoginSheet: View {
         }
         .frame(width: 900, height: 640)
         .onAppear {
-            if let url = URL(string: "https://pan.quark.cn/") {
-                webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-                webView.load(URLRequest(url: url))
-            }
+            Task { await prepareAndLoadLoginPage() }
+        }
+    }
+
+    /// 本地已没有保存的夸克登录态（例如刚退出登录）时，先清掉 WebKit 里
+    /// quark.cn 的 Cookie 与站点数据，再打开登录页，避免退出后重新打开
+    /// 仍是已登录状态、把旧 Cookie 又提取回来。
+    private func prepareAndLoadLoginPage() async {
+        if !store.hasQuarkCookie {
+            await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: "quark.cn")
+        }
+        if let url = URL(string: "https://pan.quark.cn/") {
+            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+            webView.load(URLRequest(url: url))
         }
     }
 
@@ -87,8 +97,11 @@ struct QuarkLoginSheet: View {
                 continuation.resume(returning: cookies)
             }
         }
-        let relevant = storeCookies.filter {
-            $0.domain.contains("quark.cn")
+        let now = Date()
+        let relevant = storeCookies.filter { cookie in
+            WebLoginSessionCleaner.cookieDomain(cookie.domain, matches: "quark.cn")
+                && !cookie.value.isEmpty
+                && (cookie.expiresDate.map { $0 > now } ?? true)
         }
         let cookieHeader = relevant.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
         if cookieHeader.isEmpty {
