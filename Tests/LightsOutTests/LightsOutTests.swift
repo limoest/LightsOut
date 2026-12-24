@@ -367,9 +367,9 @@ struct APIParserTests {
             paletteSeed: PaletteSeed.cinemaPresets[0]
         )
         var local = PersistedState()
-        local.doubanEntries = [DoubanEntry(item: item, status: .wish, markedDateText: "2026-01-01")]
+        local.doubanEntries = [DoubanEntry(status: .wish, item: item, markedDateText: "2026-01-01")]
         var remote = PersistedState()
-        remote.doubanEntries = [DoubanEntry(item: item, status: .watched, userRating: 9.0, markedDateText: "2026-02-01")]
+        remote.doubanEntries = [DoubanEntry(status: .watched, item: item, userRating: 9.0, markedDateText: "2026-02-01")]
 
         let merged = ICloudSyncService.merge(local: local, remote: remote)
         #expect(merged.doubanEntries.count == 1)
@@ -913,5 +913,418 @@ struct DanmakuLaneMathTests {
             after: leader, followerSpeed: 100, canvasWidth: 800
         )
         #expect(abs(required - 7.0) < 0.001)
+    }
+}
+
+@Suite("Tracking Type Filter")
+struct TrackingTypeFilterTests {
+    private typealias TypeFilter = TrackingView.TypeFilter
+
+    private func item(
+        _ id: String,
+        kind: MediaKind,
+        genres: [String] = [],
+        rating: Double? = nil
+    ) -> MediaItem {
+        MediaItem(id: id, title: id, kind: kind, rating: rating, genres: genres)
+    }
+
+    @Test func `douban movie and series kinds map directly`() {
+        #expect(TypeFilter.category(for: item("m", kind: .movie, genres: ["剧情"])) == .movie)
+        #expect(TypeFilter.category(for: item("s", kind: .series, genres: ["剧情"])) == .series)
+        // Desktop-HTML fallback entries carry no genres at all.
+        #expect(TypeFilter.category(for: item("bare", kind: .movie)) == .movie)
+    }
+
+    @Test func `documentary anime and variety derive from douban genres`() {
+        // Douban stores these as kind .movie/.series plus a genre tag.
+        #expect(TypeFilter.category(for: item("doc-film", kind: .movie, genres: ["纪录片"])) == .documentary)
+        #expect(TypeFilter.category(for: item("doc-series", kind: .series, genres: ["纪录片", "自然"])) == .documentary)
+        #expect(TypeFilter.category(for: item("anime-film", kind: .movie, genres: ["动画", "奇幻"])) == .anime)
+        #expect(TypeFilter.category(for: item("anime-series", kind: .series, genres: ["动画"])) == .anime)
+        #expect(TypeFilter.category(for: item("show", kind: .series, genres: ["真人秀"])) == .variety)
+        #expect(TypeFilter.category(for: item("talk", kind: .series, genres: ["脱口秀"])) == .variety)
+    }
+
+    @Test func `explicit kind wins even without genres`() {
+        #expect(TypeFilter.category(for: item("d", kind: .documentary)) == .documentary)
+        #expect(TypeFilter.category(for: item("a", kind: .anime)) == .anime)
+        #expect(TypeFilter.category(for: item("v", kind: .variety)) == .variety)
+    }
+
+    @Test func `genre category is exclusive so it leaves movie and series`() {
+        let doc = item("doc", kind: .movie, genres: ["纪录片"])
+        #expect(TypeFilter.documentary.matches(doc))
+        #expect(!TypeFilter.movie.matches(doc))
+        #expect(TypeFilter.all.matches(doc))
+    }
+
+    @Test func `local files only appear under all`() {
+        let file = item("f", kind: .file)
+        #expect(TypeFilter.category(for: file) == nil)
+        #expect(TypeFilter.all.matches(file))
+        #expect(!TypeFilter.movie.matches(file))
+    }
+
+    @Test func `filtering preserves the existing sort order`() {
+        // Pre-sorted by rating desc, as the view hands it over.
+        let sorted = [
+            item("doc-high", kind: .movie, genres: ["纪录片"], rating: 9.5),
+            item("film", kind: .movie, genres: ["剧情"], rating: 9.0),
+            item("doc-low", kind: .series, genres: ["纪录片"], rating: 8.0)
+        ]
+        let docs = TypeFilter.documentary.filtering(sorted) { $0 }
+        #expect(docs.map(\.id) == ["doc-high", "doc-low"])
+        #expect(TypeFilter.all.filtering(sorted) { $0 }.map(\.id) == sorted.map(\.id))
+        #expect(TypeFilter.anime.filtering(sorted) { $0 }.isEmpty)
+    }
+
+    @Test func `counts partition the tab and add up to all`() {
+        let items = [
+            item("m1", kind: .movie, genres: ["剧情"]),
+            item("m2", kind: .movie),
+            item("s1", kind: .series, genres: ["悬疑"]),
+            item("d1", kind: .series, genres: ["纪录片"]),
+            item("a1", kind: .series, genres: ["动画"]),
+            item("v1", kind: .series, genres: ["真人秀"])
+        ]
+        let counts = TypeFilter.counts(for: items)
+        #expect(counts[.all] == 6)
+        #expect(counts[.movie] == 2)
+        #expect(counts[.series] == 1)
+        #expect(counts[.documentary] == 1)
+        #expect(counts[.anime] == 1)
+        #expect(counts[.variety] == 1)
+        let categoryTotal = TypeFilter.allCases
+            .filter { $0 != .all }
+            .reduce(0) { $0 + (counts[$1] ?? 0) }
+        #expect(categoryTotal == counts[.all])
+        #expect(TypeFilter.counts(for: [])[.all] == 0)
+    }
+}
+
+// MARK: - Douban mark / unmark writes (pure logic only, no real writes)
+
+@Suite("DoubanMark")
+struct DoubanMarkTests {
+    /// Asserts `body` throws exactly `expected` (DoubanError is Equatable).
+    private func expectDoubanError(
+        _ expected: DoubanError,
+        _ body: () throws -> Void
+    ) {
+        do {
+            try body()
+            Issue.record("expected \(expected), but nothing was thrown")
+        } catch let error as DoubanError {
+            #expect(error == expected)
+        } catch {
+            Issue.record("expected \(expected), got \(error)")
+        }
+    }
+
+    private func expectNoThrow(_ body: () throws -> Void) {
+        do {
+            try body()
+        } catch {
+            Issue.record("expected success, got \(error)")
+        }
+    }
+
+    @Test func `extracts ck from cookie header variants`() {
+        #expect(DoubanService.extractCK(from: "bid=xyz; ck=abc123; dbcl2=\"1:x\"") == "abc123")
+        #expect(DoubanService.extractCK(from: "ck=\"quoted-value\"") == "quoted-value")
+        #expect(DoubanService.extractCK(from: "  ck = spaced  ; bid=xyz") == "spaced")
+        #expect(DoubanService.extractCK(from: "ck=first; ck=second") == "first")
+        #expect(DoubanService.extractCK(from: "ck=; ck=later") == "later")
+        #expect(DoubanService.extractCK(from: "ck=a=b=c") == "a=b=c")
+        // A ck= hiding inside another quoted value is not the real ck.
+        #expect(DoubanService.extractCK(from: "dbcl2=\"123:abc;ck=fake\"; ck=real") == "real")
+        #expect(DoubanService.extractCK(from: "dbcl2=\"123:abc;ck=fake\"") == nil)
+    }
+
+    @Test func `missing or empty ck yields nil`() {
+        #expect(DoubanService.extractCK(from: "") == nil)
+        #expect(DoubanService.extractCK(from: "bid=xyz; dbcl2=\"98765432:abcdef\"") == nil)
+        #expect(DoubanService.extractCK(from: "ck=") == nil)
+        #expect(DoubanService.extractCK(from: "ck=\"\"") == nil)
+        #expect(DoubanService.extractCK(from: "ckx=abc; xck=def") == nil)
+    }
+
+    @Test func `mark request carries only ck in the body`() throws {
+        let cookie = "bid=xyz; ck=abc def; dbcl2=\"98765432:abcdef\""
+        let req = try DoubanService.markRequest(
+            subjectID: "35000001",
+            isTV: false,
+            action: .mark(.watched),
+            cookie: cookie
+        )
+        #expect(req.httpMethod == "POST")
+        #expect(
+            req.url?.absoluteString
+                == "https://m.douban.com/rexxar/api/v2/movie/35000001/done?for_mobile=1"
+        )
+        #expect(
+            req.value(forHTTPHeaderField: "Referer")
+                == "https://m.douban.com/movie/subject/35000001/"
+        )
+        #expect(req.value(forHTTPHeaderField: "Accept") == "application/json")
+        #expect(
+            req.value(forHTTPHeaderField: "Content-Type")
+                == "application/x-www-form-urlencoded"
+        )
+        #expect(req.value(forHTTPHeaderField: "User-Agent")?.contains("iPhone") == true)
+        #expect(req.value(forHTTPHeaderField: "Cookie") == cookie)
+        let body = String(decoding: req.httpBody ?? Data(), as: UTF8.self)
+        #expect(body == "ck=abc%20def")
+        // Rating / comment / tags must be omitted, never sent empty.
+        #expect(!body.contains("rating"))
+        #expect(!body.contains("comment"))
+        #expect(!body.contains("tags"))
+    }
+
+    @Test func `mark request maps statuses and tv unmark`() throws {
+        let cookie = "ck=abc"
+        let cases: [(DoubanMarkAction, String)] = [
+            (.mark(.wish), "mark"),
+            (.mark(.watching), "doing"),
+            (.mark(.watched), "done"),
+            (.unmark, "unmark")
+        ]
+        for (action, segment) in cases {
+            let req = try DoubanService.markRequest(
+                subjectID: "37069655",
+                isTV: true,
+                action: action,
+                cookie: cookie
+            )
+            #expect(
+                req.url?.absoluteString
+                    == "https://m.douban.com/rexxar/api/v2/tv/37069655/\(segment)?for_mobile=1"
+            )
+            #expect(
+                req.value(forHTTPHeaderField: "Referer")
+                    == "https://m.douban.com/tv/subject/37069655/"
+            )
+        }
+        #expect(DoubanMarkAction.mark(.wish).targetStatus == .wish)
+        #expect(DoubanMarkAction.unmark.targetStatus == nil)
+    }
+
+    @Test func `mark request refuses missing ck and non-numeric id`() {
+        expectDoubanError(.incompleteLogin) {
+            _ = try DoubanService.markRequest(
+                subjectID: "35000001",
+                isTV: false,
+                action: .mark(.wish),
+                cookie: "bid=xyz; dbcl2=\"98765432:abcdef\""
+            )
+        }
+        expectDoubanError(.invalidSubjectID) {
+            _ = try DoubanService.markRequest(
+                subjectID: "sub-abc",
+                isTV: false,
+                action: .unmark,
+                cookie: "ck=abc"
+            )
+        }
+        #expect(DoubanService.extractSubjectID(from: "douban-sub-abc") == nil)
+        #expect(DoubanService.extractSubjectID(from: "douban-123abc") == nil)
+        #expect(DoubanService.normalizedItemID(subjectID: "123") == "douban-123")
+    }
+
+    @Test func `entries after mark changes status preserving rating and comment`() {
+        let hotItem = MediaItem(id: "douban-hot-tv-200", title: "热门剧集", kind: .series)
+        let existing = DoubanEntry(
+            status: .wish,
+            item: MediaItem(
+                id: "douban-hot-tv-200",
+                title: "热门剧集",
+                kind: .series,
+                overview: "来自豆瓣「想看」，点击搜索。"
+            ),
+            userRating: 9.0,
+            comment: "好看",
+            markedDateText: "2026-01-01 10:00:00"
+        )
+        let other = DoubanEntry(
+            status: .watched,
+            item: MediaItem(id: "douban-300", title: "别的片", kind: .movie)
+        )
+        let updated = DoubanService.entriesAfterMark(
+            [existing, other],
+            item: hotItem,
+            subjectID: "200",
+            target: .watched
+        )
+        #expect(updated.count == 2)
+        #expect(updated[0].status == .watched)
+        #expect(updated[0].item.id == "douban-200")
+        #expect(updated[0].userRating == 9.0)
+        #expect(updated[0].comment == "好看")
+        #expect(updated[0].markedDateText == "2026-01-01 10:00:00")
+        #expect(updated[0].item.overview.contains("来自豆瓣「看过」"))
+        #expect(updated[1].item.id == "douban-300")
+    }
+
+    @Test func `entries after mark inserts new and unmark removes`() {
+        let hotItem = MediaItem(id: "douban-hot-movie-100", title: "热门电影", kind: .movie)
+        let other = DoubanEntry(
+            status: .wish,
+            item: MediaItem(id: "douban-300", title: "别的片", kind: .movie)
+        )
+        let inserted = DoubanService.entriesAfterMark(
+            [other],
+            item: hotItem,
+            subjectID: "100",
+            target: .wish,
+            markedDateText: "2026-12-24 16:00:00"
+        )
+        #expect(inserted.count == 2)
+        #expect(inserted[0].item.id == "douban-100")
+        #expect(inserted[0].status == .wish)
+        #expect(inserted[0].markedDateText == "2026-12-24 16:00:00")
+
+        let removed = DoubanService.entriesAfterMark(
+            inserted,
+            item: hotItem,
+            subjectID: "100",
+            target: nil
+        )
+        #expect(removed.map(\.item.id) == ["douban-300"])
+
+        // Duplicate entries for one subject collapse to the first.
+        let duplicate = DoubanEntry(
+            status: .watching,
+            item: MediaItem(id: "douban-100", title: "热门电影", kind: .movie)
+        )
+        let collapsed = DoubanService.entriesAfterMark(
+            [inserted[0], duplicate],
+            item: hotItem,
+            subjectID: "100",
+            target: .watching
+        )
+        #expect(collapsed.count == 1)
+        #expect(collapsed[0].status == .watching)
+    }
+
+    @Test func `verification matches target status or absence`() {
+        let entries = [
+            DoubanEntry(
+                status: .watched,
+                item: MediaItem(id: "douban-100", title: "甲", kind: .movie)
+            )
+        ]
+        #expect(DoubanService.verificationMatches(entries: entries, subjectID: "100", target: .watched))
+        #expect(!DoubanService.verificationMatches(entries: entries, subjectID: "100", target: .wish))
+        #expect(!DoubanService.verificationMatches(entries: entries, subjectID: "100", target: nil))
+        #expect(DoubanService.verificationMatches(entries: [], subjectID: "100", target: nil))
+        #expect(!DoubanService.verificationMatches(entries: [], subjectID: "100", target: .wish))
+    }
+
+    @Test func `mark response accepts success shapes`() {
+        let subjectURL = URL(string: "https://m.douban.com/rexxar/api/v2/movie/100/done?for_mobile=1")
+        expectNoThrow {
+            try DoubanService.validateMarkResponse(
+                statusCode: 200,
+                data: Data(#"{"id":"1","status":"done","subject":{"id":"100"}}"#.utf8),
+                finalURL: subjectURL
+            )
+        }
+        expectNoThrow {
+            try DoubanService.validateMarkResponse(
+                statusCode: 200,
+                data: Data(#"{"code":0,"msg":"success"}"#.utf8),
+                finalURL: subjectURL
+            )
+        }
+        expectNoThrow {
+            try DoubanService.validateMarkResponse(
+                statusCode: 204,
+                data: Data(),
+                finalURL: subjectURL
+            )
+        }
+    }
+
+    @Test func `mark response rejects verification login and html pages`() {
+        expectDoubanError(.verificationRequired) {
+            try DoubanService.validateMarkResponse(
+                statusCode: 200,
+                data: Data("<html><body>sec.douban.com 有异常请求从你的 IP 发出</body></html>".utf8),
+                finalURL: URL(string: "https://sec.douban.com/captcha")
+            )
+        }
+        expectDoubanError(.authExpired) {
+            try DoubanService.validateMarkResponse(
+                statusCode: 200,
+                data: Data("<html><body>登录豆瓣</body></html>".utf8),
+                finalURL: URL(string: "https://accounts.douban.com/passport/login")
+            )
+        }
+        expectDoubanError(.authExpired) {
+            try DoubanService.validateMarkResponse(
+                statusCode: 401,
+                data: Data(#"{"msg":"need_login"}"#.utf8),
+                finalURL: nil
+            )
+        }
+        expectDoubanError(.verificationRequired) {
+            try DoubanService.validateMarkResponse(
+                statusCode: 403,
+                data: Data(),
+                finalURL: nil
+            )
+        }
+        // A plain 200 HTML page is never a mark confirmation.
+        expectDoubanError(.markRejected("豆瓣返回了网页，没确认标记成功")) {
+            try DoubanService.validateMarkResponse(
+                statusCode: 200,
+                data: Data("<html><body>出错了</body></html>".utf8),
+                finalURL: URL(string: "https://m.douban.com/movie/subject/100/")
+            )
+        }
+    }
+
+    @Test func `mark response rejects error code and message shapes`() {
+        expectDoubanError(.authExpired) {
+            try DoubanService.validateMarkResponse(
+                statusCode: 400,
+                data: Data(#"{"msg":"invalid_credencial","code":106}"#.utf8),
+                finalURL: nil
+            )
+        }
+        expectDoubanError(.markRejected("已经标记过了")) {
+            try DoubanService.validateMarkResponse(
+                statusCode: 200,
+                data: Data(#"{"code":1001,"msg":"已经标记过了"}"#.utf8),
+                finalURL: nil
+            )
+        }
+        expectDoubanError(.markRejected("参数不对")) {
+            try DoubanService.validateMarkResponse(
+                statusCode: 200,
+                data: Data(#"{"message":"参数不对"}"#.utf8),
+                finalURL: nil
+            )
+        }
+        expectDoubanError(.markRejected("HTTP 500")) {
+            try DoubanService.validateMarkResponse(
+                statusCode: 500,
+                data: Data("server error".utf8),
+                finalURL: nil
+            )
+        }
+    }
+
+    @Test func `strict interests payload validation`() {
+        #expect(DoubanService.isValidRexxarInterestsPayload(
+            data: Data(#"{"total":0,"interests":[]}"#.utf8)
+        ))
+        #expect(!DoubanService.isValidRexxarInterestsPayload(
+            data: Data("<html><body>登录豆瓣</body></html>".utf8)
+        ))
+        #expect(!DoubanService.isValidRexxarInterestsPayload(
+            data: Data(#"{"msg":"invalid_credencial"}"#.utf8)
+        ))
     }
 }

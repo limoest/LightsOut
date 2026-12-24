@@ -12,6 +12,12 @@ struct PosterCard: View {
     /// don't provide them simply don't show that menu item.
     var isFavorite: Bool = false
     var onToggleFavorite: (() -> Void)? = nil
+    /// Optional extra context-menu section (e.g. Douban mark actions on
+    /// the tracking tabs), shown between the favourite item and
+    /// 复制标题， separated by dividers. A closure returning `AnyView`
+    /// keeps PosterCard non-generic for its other call sites; nesting a
+    /// second `.contextMenu` would replace this one instead of adding.
+    var extraContextMenu: (() -> AnyView)? = nil
     let onTap: () -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -163,6 +169,11 @@ struct PosterCard: View {
                 } label: {
                     Label(isFavorite ? "取消追剧" : "加入追剧", systemImage: isFavorite ? "bookmark.slash" : "bookmark")
                 }
+            }
+            if let extraContextMenu {
+                Divider()
+                extraContextMenu()
+                Divider()
             }
             Button {
                 NSPasteboard.general.clearContents()

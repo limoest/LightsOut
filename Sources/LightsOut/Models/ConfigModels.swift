@@ -33,16 +33,52 @@ enum SearchSourceType: String, CaseIterable, Identifiable, Codable, Sendable {
 struct LossyDecodableArray<Element: Decodable>: Decodable {
     let elements: [Element]
 
-    private struct AnyDecodable: Decodable {}
+    /// Swallows one arbitrary JSON value (scalar, array or object) so a
+    /// malformed element always advances the unkeyed container. The old
+    /// empty-struct version could not decode scalars at all, so the
+    /// container never advanced and decoding hung forever.
+    private struct AnyDecodable: Decodable {
+        private struct DynamicKey: CodingKey {
+            var stringValue: String
+            var intValue: Int? { nil }
+            init?(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+
+        init(from decoder: Decoder) throws {
+            let single = try decoder.singleValueContainer()
+            if single.decodeNil() { return }
+            if (try? single.decode(Bool.self)) != nil { return }
+            if (try? single.decode(Double.self)) != nil { return }
+            if (try? single.decode(String.self)) != nil { return }
+            if var unkeyed = try? decoder.unkeyedContainer() {
+                while !unkeyed.isAtEnd {
+                    _ = try unkeyed.decode(AnyDecodable.self)
+                }
+                return
+            }
+            let keyed = try decoder.container(keyedBy: DynamicKey.self)
+            for key in keyed.allKeys {
+                _ = try keyed.decode(AnyDecodable.self, forKey: key)
+            }
+        }
+    }
 
     init(from decoder: Decoder) throws {
         var container = try decoder.unkeyedContainer()
         var decoded: [Element] = []
+        // Belt and braces against a decoder whose failed element decode
+        // does not advance: never iterate more than the element count.
+        let maxIterations = container.count.map { $0 + 1 } ?? Int.max
+        var iterations = 0
         while !container.isAtEnd {
+            iterations += 1
+            if iterations > maxIterations { break }
             if let item = try? container.decode(Element.self) {
                 decoded.append(item)
-            } else {
-                _ = try? container.decode(AnyDecodable.self)
+            } else if (try? container.decode(AnyDecodable.self)) == nil {
+                // Cannot even swallow this value; stop rather than spin.
+                break
             }
         }
         self.elements = decoded
@@ -59,6 +95,44 @@ extension KeyedDecodingContainer {
 
     func decodeLossyArray<T: Decodable>(_ type: T.Type, forKey key: Key) -> [T] {
         (try? decodeIfPresent(LossyDecodableArray<T>.self, forKey: key))?.elements ?? []
+    }
+
+    /// Decodes a date stored either as an ISO-8601 string (exported
+    /// backups) or as a number (seconds since the reference date, the
+    /// `JSONEncoder` default used by state.json / the iCloud envelope),
+    /// whichever strategy the caller's decoder was configured with.
+    /// Without this, an ISO file read by a default decoder (or a numeric
+    /// file read by an ISO decoder) "succeeds" lossily with every date
+    /// silently reset to its default, because the surrounding models
+    /// swallow the per-field failure.
+    func decodeLossyDate(forKey key: Key, default defaultValue: Date) -> Date {
+        decodeLossyDateIfPresent(forKey: key) ?? defaultValue
+    }
+
+    func decodeLossyDateIfPresent(forKey key: Key) -> Date? {
+        if let date = try? decodeIfPresent(Date.self, forKey: key) {
+            return date
+        }
+        if let seconds = try? decodeIfPresent(Double.self, forKey: key) {
+            return Date(timeIntervalSinceReferenceDate: seconds)
+        }
+        if let text = try? decodeIfPresent(String.self, forKey: key) {
+            return LossyDateParser.parseISO8601(text)
+        }
+        return nil
+    }
+}
+
+enum LossyDateParser {
+    static func parseISO8601(_ text: String) -> Date? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: trimmed) { return date }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: trimmed)
     }
 }
 
@@ -234,7 +308,7 @@ struct ICloudSyncConfig: Hashable, Codable, Sendable {
         isEnabled = c.decodeLossy(Bool.self, forKey: .isEnabled, default: false)
         includeSecrets = c.decodeLossy(Bool.self, forKey: .includeSecrets, default: false)
         customFolderPath = try? c.decodeIfPresent(String.self, forKey: .customFolderPath)
-        lastSyncedAt = try? c.decodeIfPresent(Date.self, forKey: .lastSyncedAt)
+        lastSyncedAt = c.decodeLossyDateIfPresent(forKey: .lastSyncedAt)
         lastStatus = try? c.decodeIfPresent(String.self, forKey: .lastStatus)
     }
 }
@@ -348,7 +422,7 @@ struct QuarkAccountProfile: Hashable, Codable, Sendable {
         isSVIP = c.decodeLossy(Bool.self, forKey: .isSVIP, default: false)
         totalCapacityBytes = c.decodeLossy(Int64.self, forKey: .totalCapacityBytes, default: 0)
         usedCapacityBytes = c.decodeLossy(Int64.self, forKey: .usedCapacityBytes, default: 0)
-        lastVerifiedAt = c.decodeLossy(Date.self, forKey: .lastVerifiedAt, default: .distantPast)
+        lastVerifiedAt = c.decodeLossyDate(forKey: .lastVerifiedAt, default: .distantPast)
     }
 
     var capacitySummary: String {
@@ -566,7 +640,7 @@ struct DoubanAccountProfile: Hashable, Codable, Sendable {
         userID = c.decodeLossy(String.self, forKey: .userID, default: "")
         nickname = c.decodeLossy(String.self, forKey: .nickname, default: "豆瓣用户")
         avatarURL = try? c.decodeIfPresent(String.self, forKey: .avatarURL)
-        lastSyncedAt = try? c.decodeIfPresent(Date.self, forKey: .lastSyncedAt)
+        lastSyncedAt = c.decodeLossyDateIfPresent(forKey: .lastSyncedAt)
         wishCount = c.decodeLossy(Int.self, forKey: .wishCount, default: 0)
         watchingCount = c.decodeLossy(Int.self, forKey: .watchingCount, default: 0)
         watchedCount = c.decodeLossy(Int.self, forKey: .watchedCount, default: 0)

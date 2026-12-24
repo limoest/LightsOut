@@ -27,7 +27,15 @@ struct MediaDetailSheet: View {
     /// list may be incomplete and should say so quietly.
     @State private var truncatedLineIDs: Set<String> = []
     @State private var isCheckingLines: Bool = false
+    /// Entry awaiting the 取消标记 confirmation (also removes the mark
+    /// from the user's Douban account).
+    @State private var pendingDoubanUnmarkEntry: DoubanEntry?
     @State private var checkLinesTask: Task<Void, Never>?
+    /// Bumped when the sheet closes, and cleared presentation flag, so an
+    /// async play/parse that finishes after dismissal cannot resurrect
+    /// the player. Checked after every await in `playEpisode`.
+    @State private var sheetGeneration: Int = 0
+    @State private var isSheetPresented: Bool = true
     @State private var showHiddenDeadLines: Bool = false
     @State private var measuredContentHeight: CGFloat?
 
@@ -145,6 +153,23 @@ struct MediaDetailSheet: View {
         return String(format: "%02d:%02d", total / 60, total % 60)
     }
 
+    /// True only while this exact detail is still the presented one.
+    /// The store check covers dismissal paths that bypass this view
+    /// (backdrop tap / Esc in ContentView) before `onDisappear` runs.
+    private func isStillPresented(generation: Int) -> Bool {
+        isSheetPresented
+            && generation == sheetGeneration
+            && store.selectedMediaDetail?.id == item.id
+    }
+
+    /// Close initiated from inside the sheet: invalidate in-flight async
+    /// work first, then dismiss.
+    private func closeSheet() {
+        sheetGeneration += 1
+        isSheetPresented = false
+        onClose()
+    }
+
     var body: some View {
         GeometryReader { proxy in
             // Card follows the window: never wider than 740, never closer
@@ -198,7 +223,7 @@ struct MediaDetailSheet: View {
             )
         }
         .overlay(alignment: .topTrailing) {
-            Button(action: onClose) {
+            Button(action: closeSheet) {
                 Image(systemName: "xmark")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(.white)
@@ -219,6 +244,7 @@ struct MediaDetailSheet: View {
         )
         .shadow(color: .black.opacity(0.52), radius: 38, y: 18)
         .onAppear {
+            isSheetPresented = true
             if item.sourceLines.isEmpty, item.id.hasPrefix("drive-item-") {
                 let fid = String(item.id.dropFirst("drive-item-".count))
                 if !fid.isEmpty {
@@ -257,6 +283,8 @@ struct MediaDetailSheet: View {
             }
         }
         .onDisappear {
+            sheetGeneration += 1
+            isSheetPresented = false
             checkLinesTask?.cancel()
             checkLinesTask = nil
         }
@@ -264,6 +292,35 @@ struct MediaDetailSheet: View {
             await loadDoubanDetailIfNeeded()
             if (item.posterURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true), !item.isDemo {
                 await scrapePoster(silent: true)
+            }
+        }
+        .confirmationDialog(
+            pendingDoubanUnmarkEntry.map { "取消《\($0.item.title)》的豆瓣标记？" } ?? "取消豆瓣标记？",
+            isPresented: Binding(
+                get: { pendingDoubanUnmarkEntry != nil },
+                set: { if !$0 { pendingDoubanUnmarkEntry = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let entry = pendingDoubanUnmarkEntry {
+                Button("取消豆瓣标记", role: .destructive) {
+                    pendingDoubanUnmarkEntry = nil
+                    Task {
+                        await store.unmarkDouban(entry: entry)
+                        // Only clear the shown short comment if the mark
+                        // really went away; a failed write keeps it.
+                        if store.doubanEntry(for: item) == nil {
+                            doubanComment = nil
+                        }
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingDoubanUnmarkEntry = nil
+            }
+        } message: {
+            if let entry = pendingDoubanUnmarkEntry {
+                Text(AppStore.doubanUnmarkWarning(for: entry))
             }
         }
     }
@@ -425,7 +482,7 @@ struct MediaDetailSheet: View {
                     Task { await parseSelectedLine(autoPlayFirst: true) }
                 } else {
                     store.pendingSearchQuery = item.isDemo ? "" : item.title
-                    onClose()
+                    closeSheet()
                     withAnimation(LightsOutMotion.fluid) {
                         store.isSearchPresented = true
                     }
@@ -463,6 +520,8 @@ struct MediaDetailSheet: View {
             }
             .buttonStyle(.plain)
 
+            doubanMarkMenu
+
             Button {
                 Task { await scrapePoster() }
             } label: {
@@ -488,6 +547,68 @@ struct MediaDetailSheet: View {
             .buttonStyle(.plain)
             .help("复制分享信息（片名、评分、简介）")
             .accessibilityLabel("复制分享信息")
+        }
+    }
+
+    /// 豆瓣 mark menu, shown only for items with a numeric Douban subject
+    /// id (synced entries and hot-list items alike). The label carries
+    /// the current status; the menu offers the three statuses (current
+    /// check-marked and disabled) and, when marked, 取消标记 behind the
+    /// same confirmation as the tracking tabs. Writes go to Douban
+    /// first via the store — this view never edits the local list.
+    @ViewBuilder
+    private var doubanMarkMenu: some View {
+        if DoubanService.extractSubjectID(from: item.id) != nil {
+            let entry = store.doubanEntry(for: item)
+            Menu {
+                ForEach(DoubanStatus.allCases) { status in
+                    Button {
+                        Task { await store.markDouban(item: item, to: status) }
+                    } label: {
+                        Label(
+                            "标为\(status.displayName)",
+                            systemImage: entry?.status == status
+                                ? "checkmark"
+                                : doubanStatusIcon(status)
+                        )
+                    }
+                    .disabled(entry?.status == status)
+                }
+                if let entry {
+                    Divider()
+                    Button(role: .destructive) {
+                        pendingDoubanUnmarkEntry = entry
+                    } label: {
+                        Label("取消标记", systemImage: "trash")
+                    }
+                }
+            } label: {
+                Label(
+                    entry.map { "豆瓣·\($0.status.displayName)" } ?? "标记豆瓣",
+                    systemImage: entry == nil ? "bookmark" : "checkmark.circle.fill"
+                )
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9.5)
+                .glassEffect(.regular.tint(Color.black.opacity(0.24)).interactive(), in: .capsule)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .disabled(store.isMarkingDouban || store.isSyncingDouban)
+            .help("标记到豆瓣（想看 / 在看 / 看过 / 取消标记）")
+            .accessibilityLabel(
+                entry.map { "豆瓣标记，当前\($0.status.displayName)" } ?? "标记到豆瓣"
+            )
+        }
+    }
+
+    private func doubanStatusIcon(_ status: DoubanStatus) -> String {
+        switch status {
+        case .wish: "bookmark"
+        case .watching: "play.circle"
+        case .watched: "checkmark.circle"
         }
     }
 
@@ -940,16 +1061,22 @@ struct MediaDetailSheet: View {
     }
 
     private func openExternalShareLine(_ line: MediaSourceLine, urlString: String) {
+        // Share URLs come from third-party search sources: only ever hand
+        // http/https links to the system, never file://, app schemes or
+        // other handlers a crafted source could smuggle in.
+        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else {
+            store.showToast("链接格式无效，仅支持 http/https 分享链接", isError: true)
+            return
+        }
         if let code = line.passcode, !code.isEmpty {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(code, forType: .string)
             store.showToast("已复制提取码「\(code)」，正在打开\(line.provider.displayName)")
         }
-        if let url = URL(string: urlString) {
-            NSWorkspace.shared.open(url)
-        } else {
-            store.showToast("链接格式无效", isError: true)
-        }
+        NSWorkspace.shared.open(url)
     }
 
     private func scrapePoster(silent: Bool = false) async {
@@ -1024,12 +1151,16 @@ struct MediaDetailSheet: View {
                 truncatedLineIDs.remove(line.id)
             }
             guard generation == parseGeneration,
+                  isSheetPresented,
+                  store.selectedMediaDetail?.id == item.id,
                   activeLine?.id == line.id else { return }
             if autoPlayFirst, let target = matchedEpisode(in: episodes) ?? episodes.first {
                 await playEpisode(target)
             }
         } catch {
             guard generation == parseGeneration,
+                  isSheetPresented,
+                  store.selectedMediaDetail?.id == item.id,
                   activeLine?.id == line.id else { return }
             let friendly = AppStore.friendlyErrorMessage(error.localizedDescription)
             if AppStore.isDeadShareError(error.localizedDescription) || AppStore.isDeadShareError(friendly) {
@@ -1116,6 +1247,10 @@ struct MediaDetailSheet: View {
         // Re-entry guard: a second tap while a transfer is in flight must not
         // start a concurrent save/playback race (buttons are also disabled).
         guard !isStartingPlay else { return }
+        // A parse that finished after the sheet closed must not start
+        // playback from beyond the grave.
+        let generation = sheetGeneration
+        guard isStillPresented(generation: generation) else { return }
         isStartingPlay = true
         defer { isStartingPlay = false }
         statusError = nil
@@ -1126,6 +1261,7 @@ struct MediaDetailSheet: View {
             let resume = store.resumePosition(for: item.id, episode: ep)
             var resolvedLine = activeLine
             resolvedLine?.episodes = activeEpisodes
+            guard isStillPresented(generation: generation) else { return }
             onClose()
             withAnimation(LightsOutMotion.fluid) {
                 store.activePlayback = PlaybackSession(
@@ -1159,6 +1295,7 @@ struct MediaDetailSheet: View {
                 // Re-fetch fresh share stoken automatically if missing (e.g. reopened from history/favorites)
                 if resolvedTokenInfo == nil, let shareURL = line.shareURL {
                     let listing = try await QuarkClient.shared.parseShare(urlString: shareURL, passcode: line.passcode, cookie: cookie)
+                    guard isStillPresented(generation: generation) else { return }
                     resolvedTokenInfo = (listing.pwdID, listing.stoken)
                     shareTokensByLine[line.id] = resolvedTokenInfo
                     if listing.truncated {
@@ -1171,6 +1308,7 @@ struct MediaDetailSheet: View {
                     throw QuarkError.invalidShareLink
                 }
                 let tempDirID = try await QuarkClient.shared.ensureFolder(named: store.settings.tempFolderName, cookie: cookie)
+                guard isStillPresented(generation: generation) else { return }
                 let savedIDs = try await QuarkClient.shared.saveShareFile(
                     pwdID: tokenInfo.pwdID,
                     stoken: tokenInfo.stoken,
@@ -1179,12 +1317,15 @@ struct MediaDetailSheet: View {
                     toDirID: tempDirID,
                     cookie: cookie
                 )
+                // Track before the presentation guard so a file saved for a
+                // sheet that has since closed still gets cleaned up.
+                store.trackTempFileIDs(savedIDs)
+                guard isStillPresented(generation: generation) else { return }
                 guard let firstSaved = savedIDs.first else {
                     throw QuarkError.noPlayableURL
                 }
                 targetFileID = firstSaved
                 tempSavedIDs = savedIDs
-                store.trackTempFileIDs(savedIDs)
             } else if let fid = ep.fileId {
                 targetFileID = fid
             } else {
@@ -1200,6 +1341,7 @@ struct MediaDetailSheet: View {
                 preferHighest: store.settings.preferHighestQuality,
                 cookie: cookie
             )
+            guard isStillPresented(generation: generation) else { return }
 
             let resume = store.resumePosition(for: item.id, episode: ep)
             var resolvedLine = activeLine
@@ -1222,6 +1364,8 @@ struct MediaDetailSheet: View {
                 )
             }
         } catch {
+            // No error UI (or login prompt side effects) for a closed sheet.
+            guard isStillPresented(generation: generation) else { return }
             statusError = AppStore.friendlyErrorMessage(error.localizedDescription)
         }
     }

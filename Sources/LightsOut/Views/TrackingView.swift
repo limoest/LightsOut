@@ -67,9 +67,71 @@ struct TrackingView: View {
         }
     }
 
+    /// Simple type filter for the Douban tabs （想看 / 在看 / 看过）, shown as a
+    /// capsule menu next to the sort control. Douban sync only stores
+    /// `kind == .movie / .series` (subject type movie/tv), so 纪录片 / 动画 /
+    /// 综艺 are derived from the stored `genres` （豆瓣类型字段， e.g. 纪录片、
+    /// 动画、真人秀）, which the Rexxar sync saves on every entry. Entries from
+    /// the desktop-HTML fallback have no genres and fall back to 电影/剧集.
+    /// Each item maps to exactly one category, so menu counts add up to 全部.
+    enum TypeFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case movie = "电影"
+        case series = "剧集"
+        case documentary = "纪录片"
+        case anime = "动画"
+        case variety = "综艺"
+        var id: String { rawValue }
+
+        /// The single category an item belongs to, or nil for kinds the
+        /// filter doesn't offer (e.g. local video files — shown under 全部）.
+        /// Genre wins over kind: a documentary series is 纪录片， not 剧集.
+        static func category(for item: MediaItem) -> TypeFilter? {
+            let genres = Set(item.genres.map { $0.trimmingCharacters(in: .whitespaces) })
+            if item.kind == .documentary || genres.contains("纪录片") { return .documentary }
+            if item.kind == .anime || genres.contains("动画") { return .anime }
+            if item.kind == .variety || !genres.isDisjoint(with: ["真人秀", "脱口秀", "综艺"]) { return .variety }
+            switch item.kind {
+            case .movie: return .movie
+            case .series: return .series
+            case .documentary: return .documentary
+            case .anime: return .anime
+            case .variety: return .variety
+            case .file: return nil
+            }
+        }
+
+        func matches(_ item: MediaItem) -> Bool {
+            self == .all || Self.category(for: item) == self
+        }
+
+        /// Order-preserving, so it composes with whatever sort ran first.
+        func filtering<T>(_ items: [T], item: (T) -> MediaItem) -> [T] {
+            guard self != .all else { return items }
+            return items.filter { matches(item($0)) }
+        }
+
+        static func counts(for items: [MediaItem]) -> [TypeFilter: Int] {
+            var result: [TypeFilter: Int] = [.all: items.count]
+            for item in items {
+                if let category = category(for: item) {
+                    result[category, default: 0] += 1
+                }
+            }
+            return result
+        }
+    }
+
     @State private var filter: Filter = .wish
     @State private var showClearHistoryConfirm: Bool = false
+    /// Entry awaiting the 取消标记 confirmation (destructive: it also
+    /// removes the mark from the user's Douban account).
+    @State private var pendingDoubanUnmarkEntry: DoubanEntry?
     @State private var favoriteKindFilter: FavoriteKindFilter = .all
+    /// Session-only (not persisted): a stale 纪录片 filter hiding most of the
+    /// list on next launch would read as missing data. Kept across tab
+    /// switches so it applies within whichever Douban tab is showing.
+    @State private var typeFilter: TypeFilter = .all
     // Batch selection (favourites / history)
     @State private var isSelectingFavorites: Bool = false
     @State private var selectedFavoriteIDs: Set<String> = []
@@ -132,6 +194,14 @@ struct TrackingView: View {
         let currentWatchingRecords = filter == .watching ? localWatchingRecords : []
         let currentFavorites = filter == .favorites ? sortedFavorites : []
         let currentHistory = filter == .history ? sortedHistory : []
+        // Type filter runs after sorting (order-preserving), within the
+        // current tab only. On 在看 it covers both the local playback
+        // records and the Douban entries, so counts include both.
+        let visibleDoubanEntries = typeFilter.filtering(currentDoubanEntries) { $0.item }
+        let visibleWatchingRecords = typeFilter.filtering(currentWatchingRecords) { $0.item }
+        let typeCounts = TypeFilter.counts(
+            for: currentDoubanEntries.map(\.item) + currentWatchingRecords.map(\.item)
+        )
         return ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 // Header
@@ -210,7 +280,9 @@ struct TrackingView: View {
                                     .background(Color(red: 0.20, green: 0.72, blue: 0.44).opacity(0.12), in: .capsule)
                             }
                             .buttonStyle(.plain)
-                            .disabled(store.isSyncingDouban)
+                            // Marking and syncing are mutually exclusive:
+                            // a sync must not race a write + verification.
+                            .disabled(store.isSyncingDouban || store.isMarkingDouban)
                         }
                     }
                 }
@@ -258,6 +330,12 @@ struct TrackingView: View {
 
                     Spacer(minLength: 0)
 
+                    // 收藏 already has its own kind chips and 历史 is local
+                    // playback, so the type menu only sits on the Douban tabs.
+                    if filter == .wish || filter == .watching || filter == .watched {
+                        typeFilterMenu(counts: typeCounts)
+                    }
+
                     Menu {
                         ForEach(availableSortOptions) { option in
                             Button {
@@ -303,38 +381,48 @@ struct TrackingView: View {
                 Group {
                     switch filter {
                 case .wish:
-                    doubanGrid(
-                        entries: currentDoubanEntries,
-                        emptyTitle: "还没有同步豆瓣「想看」",
-                        emptyMessage: "点击右上角「登录豆瓣」或前往「我的」填写豆瓣 ID，即可同步你的全部想看片单；点海报可一键搜索网盘资源。"
-                    )
+                    if !currentDoubanEntries.isEmpty && visibleDoubanEntries.isEmpty {
+                        typeFilterEmptyState
+                    } else {
+                        doubanGrid(
+                            entries: visibleDoubanEntries,
+                            emptyTitle: "还没有同步豆瓣「想看」",
+                            emptyMessage: "点击右上角「登录豆瓣」或前往「我的」填写豆瓣 ID，即可同步你的全部想看片单；点海报可一键搜索网盘资源。"
+                        )
+                    }
 
                 case .watching:
                     if currentWatchingRecords.isEmpty && currentDoubanEntries.isEmpty {
                         emptyState(icon: "play.tv", title: "还没有正在看的影片", message: "打开任意影片开始播放，或同步豆瓣「在看」记录，都会出现在这里。")
+                    } else if visibleWatchingRecords.isEmpty && visibleDoubanEntries.isEmpty {
+                        typeFilterEmptyState
                     } else {
                         VStack(alignment: .leading, spacing: 22) {
-                            if !currentWatchingRecords.isEmpty {
+                            if !visibleWatchingRecords.isEmpty {
                                 Text("播放进度")
                                     .font(.system(size: 15, weight: .bold))
                                     .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                                historyList(currentWatchingRecords)
+                                historyList(visibleWatchingRecords)
                             }
-                            if !currentDoubanEntries.isEmpty {
+                            if !visibleDoubanEntries.isEmpty {
                                 Text("豆瓣在看")
                                     .font(.system(size: 15, weight: .bold))
                                     .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                                doubanPosterGrid(currentDoubanEntries)
+                                doubanPosterGrid(visibleDoubanEntries)
                             }
                         }
                     }
 
                 case .watched:
-                    doubanGrid(
-                        entries: currentDoubanEntries,
-                        emptyTitle: "还没有同步豆瓣「看过」",
-                        emptyMessage: "点击右上角「同步豆瓣」即可拉取你标记过「看过」的全部电影与剧集。"
-                    )
+                    if !currentDoubanEntries.isEmpty && visibleDoubanEntries.isEmpty {
+                        typeFilterEmptyState
+                    } else {
+                        doubanGrid(
+                            entries: visibleDoubanEntries,
+                            emptyTitle: "还没有同步豆瓣「看过」",
+                            emptyMessage: "点击右上角「同步豆瓣」即可拉取你标记过「看过」的全部电影与剧集。"
+                        )
+                    }
 
                 case .favorites:
                     if currentFavorites.isEmpty {
@@ -427,6 +515,28 @@ struct TrackingView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("共 \(store.watchHistory.count) 条记录将被删除，播放进度也会一并清除，此操作无法撤销。")
+        }
+        .confirmationDialog(
+            pendingDoubanUnmarkEntry.map { "取消《\($0.item.title)》的豆瓣标记？" } ?? "取消豆瓣标记？",
+            isPresented: Binding(
+                get: { pendingDoubanUnmarkEntry != nil },
+                set: { if !$0 { pendingDoubanUnmarkEntry = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let entry = pendingDoubanUnmarkEntry {
+                Button("取消豆瓣标记", role: .destructive) {
+                    pendingDoubanUnmarkEntry = nil
+                    Task { await store.unmarkDouban(entry: entry) }
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingDoubanUnmarkEntry = nil
+            }
+        } message: {
+            if let entry = pendingDoubanUnmarkEntry {
+                Text(AppStore.doubanUnmarkWarning(for: entry))
+            }
         }
         .confirmationDialog(
             "取消收藏选中的 \(selectedFavoriteIDs.count) 部？",
@@ -620,6 +730,81 @@ struct TrackingView: View {
         lhs.compare(rhs, options: [.numeric, .caseInsensitive], locale: Locale(identifier: "zh-Hans")) == .orderedAscending
     }
 
+    // MARK: - Douban type filter
+
+    /// Capsule menu matching the sort control beside it. Counts are for the
+    /// current tab, so the user can see a category is empty before picking it.
+    private func typeFilterMenu(counts: [TypeFilter: Int]) -> some View {
+        Menu {
+            ForEach(TypeFilter.allCases) { option in
+                Button {
+                    // Instant, like sorting: animating a lazy-grid reflow is janky.
+                    typeFilter = option
+                } label: {
+                    if typeFilter == option {
+                        Label("\(option.rawValue) · \(counts[option] ?? 0)", systemImage: "checkmark")
+                    } else {
+                        Text("\(option.rawValue) · \(counts[option] ?? 0)")
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal.decrease")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text(typeFilter == .all ? "全部类型" : typeFilter.rawValue)
+                    .font(.system(size: 12.5, weight: .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .opacity(0.65)
+            }
+            .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+            .padding(.horizontal, 13)
+            .padding(.vertical, 7.5)
+            .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
+            .overlay(
+                Capsule()
+                    .strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7)
+            )
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("按类型筛选")
+        .accessibilityLabel("类型筛选，当前\(typeFilter == .all ? "全部类型" : typeFilter.rawValue)")
+    }
+
+    /// Shown when the tab has entries but none in the selected type — kept
+    /// distinct from the "not synced yet" empty states, with a one-tap reset.
+    private var typeFilterEmptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "line.3.horizontal.decrease.circle")
+                .font(.system(size: 38, weight: .light))
+                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+            Text("该分类下暂无内容")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+            Text("当前标签下没有「\(typeFilter.rawValue)」类型的条目，换个类型或查看全部。")
+                .font(.system(size: 13))
+                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
+            Button("查看全部类型") {
+                typeFilter = .all
+            }
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
+            .buttonStyle(.plain)
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 80)
+    }
+
     // MARK: - Favourites kind chips + batch selection
 
     private func favoriteKindChips(all: [MediaItem]) -> some View {
@@ -803,11 +988,17 @@ struct TrackingView: View {
             spacing: 22
         ) {
             ForEach(entries) { entry in
+                // Only entries with a numeric Douban subject id can be
+                // marked back; others get no mark menu at all.
+                let isMarkable = DoubanService.extractSubjectID(from: entry.item.id) != nil
                 PosterCard(
                     item: entry.item,
                     subtitleOverride: doubanCardSubtitle(for: entry),
                     isFavorite: store.isFavorite(entry.item),
-                    onToggleFavorite: { store.toggleFavorite(entry.item) }
+                    onToggleFavorite: { store.toggleFavorite(entry.item) },
+                    extraContextMenu: isMarkable
+                        ? { AnyView(doubanMarkMenuItems(for: entry)) }
+                        : nil
                 ) {
                     withAnimation(.easeInOut(duration: 0.26)) {
                         store.selectedMediaDetail = entry.item
@@ -823,6 +1014,47 @@ struct TrackingView: View {
         parts.append(entry.item.kind.label)
         if let u = entry.userRating, u > 0 { parts.append(String(format: "我评 %.0f", u)) }
         return parts.joined(separator: " · ")
+    }
+
+    /// Right-click mark actions for a Douban poster: the three statuses
+    /// (current one check-marked and disabled), then 取消标记 behind a
+    /// confirmation. Status changes write to Douban first and toast the
+    /// result; nothing here edits the local list directly. All items
+    /// disable while a mark or a sync is in flight.
+    @ViewBuilder
+    private func doubanMarkMenuItems(for entry: DoubanEntry) -> some View {
+        ForEach(DoubanStatus.allCases) { status in
+            Button {
+                Task { await store.markDouban(entry: entry, to: status) }
+            } label: {
+                Label(
+                    "标为\(status.displayName)",
+                    systemImage: entry.status == status
+                        ? "checkmark"
+                        : doubanStatusIcon(status)
+                )
+            }
+            .disabled(
+                entry.status == status
+                    || store.isMarkingDouban
+                    || store.isSyncingDouban
+            )
+        }
+        Divider()
+        Button(role: .destructive) {
+            pendingDoubanUnmarkEntry = entry
+        } label: {
+            Label("取消标记", systemImage: "trash")
+        }
+        .disabled(store.isMarkingDouban || store.isSyncingDouban)
+    }
+
+    private func doubanStatusIcon(_ status: DoubanStatus) -> String {
+        switch status {
+        case .wish: "bookmark"
+        case .watching: "play.circle"
+        case .watched: "checkmark.circle"
+        }
     }
 
     private func historyList(_ records: [WatchRecord], selectable: Bool = false) -> some View {

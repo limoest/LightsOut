@@ -453,7 +453,7 @@ struct WatchRecord: Identifiable, Hashable, Codable, Sendable {
         sourceLineID = try? c.decodeIfPresent(String.self, forKey: .sourceLineID)
         positionSeconds = c.decodeLossy(Double.self, forKey: .positionSeconds, default: 0)
         durationSeconds = c.decodeLossy(Double.self, forKey: .durationSeconds, default: 0)
-        lastWatchedAt = c.decodeLossy(Date.self, forKey: .lastWatchedAt, default: .distantPast)
+        lastWatchedAt = c.decodeLossyDate(forKey: .lastWatchedAt, default: .distantPast)
     }
 
     var progress: Double {

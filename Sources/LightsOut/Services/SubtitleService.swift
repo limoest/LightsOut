@@ -161,9 +161,17 @@ nonisolated struct SubtitleService {
         } else {
             s -= 20
         }
-        if let target = episodeNumber, target > 0 {
-            if let matched = DanmakuService.episodeNumber(in: title), matched == target {
+        if let target = episodeNumber, target > 0,
+           let matched = DanmakuService.episodeNumber(in: title) {
+            if matched == target {
                 s += 40
+            } else {
+                // A parsed-but-wrong episode must never outrank a correct
+                // (or unnumbered pack) file on language points alone:
+                // wrong-episode bilingual scored 108 vs 103 for the
+                // correct episode before this penalty. Files with no
+                // episode number in the title are unaffected.
+                s -= 200
             }
         }
         if ["ass", "ssa", "srt", "vtt"].contains(format.lowercased()) {

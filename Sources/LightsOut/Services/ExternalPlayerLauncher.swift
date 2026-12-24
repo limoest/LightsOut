@@ -2,6 +2,15 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
+/// Outcome of a successful external launch. `droppedHeaders` is true when
+/// playback HTTP headers (Cookie / Referer / User-Agent) were present but
+/// the chosen player is not mpv-family, so they could not be forwarded and
+/// authenticated direct links may 403 there.
+struct ExternalLaunchOutcome: Sendable, Equatable {
+    let appName: String
+    let droppedHeaders: Bool
+}
+
 @MainActor
 enum ExternalPlayerLauncher {
     /// Lets the user choose any installed player `.app` without mentioning specific vendor names.
@@ -29,15 +38,38 @@ enum ExternalPlayerLauncher {
         headers: [String: String] = [:],
         fallbackToPicker: Bool = true
     ) -> Result<String, ExternalLaunchError> {
-        guard let targetURL = URL(string: urlString) else {
+        openWithOutcome(
+            urlString: urlString,
+            preferredAppPath: preferredAppPath,
+            headers: headers,
+            fallbackToPicker: fallbackToPicker
+        ).map(\.appName)
+    }
+
+    static func openWithOutcome(
+        urlString: String,
+        preferredAppPath: String?,
+        headers: [String: String] = [:],
+        fallbackToPicker: Bool = true
+    ) -> Result<ExternalLaunchOutcome, ExternalLaunchError> {
+        // Only ever hand http/https/file URLs to another app or a CLI:
+        // a stray scheme (javascript:, data:, a custom app scheme, ...)
+        // must not be opened, and http(s) needs a real host.
+        guard let targetURL = URL(string: urlString),
+              let scheme = targetURL.scheme?.lowercased(),
+              ["http", "https", "file"].contains(scheme),
+              scheme == "file" ? !targetURL.path.isEmpty : !(targetURL.host ?? "").isEmpty else {
             return .failure(.invalidURL)
         }
 
         if let appPath = preferredAppPath,
            FileManager.default.fileExists(atPath: appPath) {
             let appURL = URL(fileURLWithPath: appPath)
-            launch(targetURL: targetURL, withAppAt: appURL, headers: headers)
-            return .success(appURL.deletingPathExtension().lastPathComponent)
+            let dropped = launch(targetURL: targetURL, withAppAt: appURL, headers: headers)
+            return .success(ExternalLaunchOutcome(
+                appName: appURL.deletingPathExtension().lastPathComponent,
+                droppedHeaders: dropped
+            ))
         }
 
         // Only query default system handler for local `file://` URLs (never `http`/`https`,
@@ -47,8 +79,8 @@ enum ExternalPlayerLauncher {
            let defaultApp = NSWorkspace.shared.urlForApplication(toOpen: targetURL),
            defaultApp.standardizedFileURL != Bundle.main.bundleURL.standardizedFileURL {
             let name = defaultApp.deletingPathExtension().lastPathComponent
-            launch(targetURL: targetURL, withAppAt: defaultApp, headers: headers)
-            return .success(name)
+            let dropped = launch(targetURL: targetURL, withAppAt: defaultApp, headers: headers)
+            return .success(ExternalLaunchOutcome(appName: name, droppedHeaders: dropped))
         }
 
         if fallbackToPicker {
@@ -56,16 +88,28 @@ enum ExternalPlayerLauncher {
                 return .failure(.cancelled)
             }
             let appURL = URL(fileURLWithPath: chosen.path)
-            launch(targetURL: targetURL, withAppAt: appURL, headers: headers)
-            return .success(chosen.name)
+            let dropped = launch(targetURL: targetURL, withAppAt: appURL, headers: headers)
+            return .success(ExternalLaunchOutcome(appName: chosen.name, droppedHeaders: dropped))
         }
 
-        // Last fallback: system handler (only when picker disabled)
+        // Last fallback: system handler (only when picker disabled).
+        // Headers cannot be forwarded through NSWorkspace.open, so report
+        // them as dropped when present.
         NSWorkspace.shared.open(targetURL)
-        return .success("系统默认应用")
+        return .success(ExternalLaunchOutcome(
+            appName: "系统默认应用",
+            droppedHeaders: hasUsableHeaders(headers) && !targetURL.isFileURL
+        ))
     }
 
-    private static func launch(targetURL: URL, withAppAt appURL: URL, headers: [String: String]) {
+    private static func hasUsableHeaders(_ headers: [String: String]) -> Bool {
+        headers.values.contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    /// Returns true when headers were present but could not be forwarded
+    /// (non-mpv-family player), so the caller can warn the user.
+    @discardableResult
+    private static func launch(targetURL: URL, withAppAt appURL: URL, headers: [String: String]) -> Bool {
         let effectiveHeaders = targetURL.isFileURL ? [:] : headers
         if let family = mpvFamily(ofAppAt: appURL) {
             let cliArgs = mpvArguments(headers: effectiveHeaders, family: family)
@@ -78,9 +122,14 @@ enum ExternalPlayerLauncher {
                 if FileManager.default.isExecutableFile(atPath: iinaCLI.path) {
                     var args = ["--no-stdin"]
                     args.append(contentsOf: cliArgs)
+                    // No `--` separator: iina-cli support for it is
+                    // unverified, and `absoluteString` always carries an
+                    // http/https/file scheme, so it can never be parsed
+                    // as a CLI option. (Standalone mpv below does get
+                    // `--`, which mpv documents.)
                     args.append(targetURL.absoluteString)
                     if runDetachedProcess(executable: iinaCLI, arguments: args) {
-                        return
+                        return false
                     }
                 }
             case .mpv:
@@ -90,7 +139,7 @@ enum ExternalPlayerLauncher {
                     args.append("--")
                     args.append(targetURL.absoluteString)
                     if runDetachedProcess(executable: mpvBin, arguments: args) {
-                        return
+                        return false
                     }
                 }
             }
@@ -101,6 +150,9 @@ enum ExternalPlayerLauncher {
             withApplicationAt: appURL,
             configuration: openConfiguration(forAppAt: appURL, headers: effectiveHeaders)
         )
+        // mpv-family players receive the headers as launch arguments via
+        // openConfiguration; any other player silently drops them.
+        return hasUsableHeaders(effectiveHeaders) && mpvFamily(ofAppAt: appURL) == nil
     }
 
     @discardableResult

@@ -68,15 +68,26 @@ enum AppLog {
     // MARK: - Sanitizing
 
     private static let sanitizeRules: [(regex: NSRegularExpression, template: String)] = [
-        (#"(https?://[^\s?#]+)[?#][^\s]*"#, "$1?…"),
+        // URLs keep scheme + host (+port) only: path segments can carry
+        // tokens (e.g. danmu_api's /<TOKEN> base URL), and userinfo,
+        // query and fragment are dropped with them.
+        (#"(https?://)(?:[^\s/@]+@)?([^\s/?#:]+(?::[0-9]+)?)/[^\s]*"#, "$1$2/…"),
+        (#"(https?://)(?:[^\s/@]+@)?([^\s/?#:]+(?::[0-9]+)?)[?#][^\s]*"#, "$1$2?…"),
         (#"(?i)\b(token|cookie|secret|password|passwd|api[_-]?key|app[_-]?secret|authorization|auth)\b\s*[:=]\s*[^\s,;]+"#, "$1=***"),
+        // Cookie-style `name=value; name=value` pairs: mask every value in
+        // the run, not just ones with a credential-looking name. The first
+        // rule covers pairs followed by `;`, the second the pair after a
+        // `;` (including the last one, which has no trailing semicolon).
+        (#"\b([A-Za-z0-9_\-\.]+)=[^\s;,]+(?=\s*;)"#, "$1=***"),
+        (#";\s*([A-Za-z0-9_\-\.]+)=[^\s;,]+"#, "; $1=***"),
         (#"(?i)\bBearer\s+[A-Za-z0-9._\-]+"#, "Bearer ***"),
         (#"\b([A-Za-z0-9_\-]{6})[A-Za-z0-9_\-]{26,}\b"#, "$1…***")
     ].compactMap { pattern, template in
         (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
     }
 
-    /// Strip URL query/fragment and mask credential-looking values.
+    /// Reduce URLs to scheme + host and mask credential-looking values
+    /// (including cookie-style `name=value;` pairs).
     /// Applied on write and again on export (defense in depth).
     static func sanitized(_ text: String) -> String {
         var result = text

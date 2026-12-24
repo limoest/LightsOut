@@ -14,6 +14,9 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
     private weak var preparedLayer: AVPlayerLayer?
     private(set) var isActive = false
     var onActiveChange: ((Bool) -> Void)?
+    /// Called when the user asks PiP to restore the full interface, so the
+    /// owner can bring the player window back to the front.
+    var onRestoreUserInterface: (() -> Void)?
 
     static var isSupported: Bool {
         AVPictureInPictureController.isPictureInPictureSupported()
@@ -80,7 +83,10 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
         _ controller: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
-        completionHandler(true)
+        Task { @MainActor in
+            onRestoreUserInterface?()
+            completionHandler(true)
+        }
     }
 
     nonisolated func pictureInPictureController(
@@ -109,14 +115,42 @@ final class NowPlayingController: NSObject {
     var onPrevious: (() -> Void)?
 
     private var isSetUp = false
+    /// Ownership of the shared MPRemoteCommandCenter / Now Playing info.
+    /// A new player session's setUp() takes ownership; an older session
+    /// clearing afterwards must not disable the new session's media keys
+    /// or wipe its Now Playing info.
+    private static var nextOwnershipGeneration = 0
+    private static var currentOwnerGeneration: Int?
+    private var ownershipGeneration: Int?
+    private var isCurrentOwner: Bool {
+        ownershipGeneration != nil && ownershipGeneration == Self.currentOwnerGeneration
+    }
     private var registeredTargets: [(MPRemoteCommand, Any)] = []
     private var artworkURLString: String?
     private var artwork: MPMediaItemArtwork?
     private var artworkTask: Task<Void, Never>?
     private var lastInfo: [String: Any] = [:]
 
+    private func claimOwnership() {
+        Self.nextOwnershipGeneration += 1
+        ownershipGeneration = Self.nextOwnershipGeneration
+        Self.currentOwnerGeneration = ownershipGeneration
+    }
+
+    private func ensureCommandsEnabled() {
+        for (command, _) in registeredTargets {
+            command.isEnabled = true
+        }
+    }
+
     func setUp() {
-        guard !isSetUp else { return }
+        // Re-appearing with targets already registered still re-claims
+        // ownership (another session may have taken it in between).
+        claimOwnership()
+        guard !isSetUp else {
+            ensureCommandsEnabled()
+            return
+        }
         isSetUp = true
         // Register all MPRemoteCommand targets inside a `nonisolated` helper
         // so Swift 6 does NOT infer `@MainActor` isolation on the ObjC callback
@@ -197,6 +231,18 @@ final class NowPlayingController: NSObject {
         isPlaying: Bool,
         artworkURLString: String?
     ) {
+        // A superseded session must not overwrite the current owner's
+        // Now Playing info; if the previous owner cleared and nobody owns
+        // the commands now, this (still set-up) session takes ownership
+        // back. Either way the owner's commands stay enabled.
+        if isCurrentOwner {
+            ensureCommandsEnabled()
+        } else if Self.currentOwnerGeneration == nil, isSetUp {
+            claimOwnership()
+            ensureCommandsEnabled()
+        } else {
+            return
+        }
         let normalizedURL = artworkURLString?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveURL = (normalizedURL?.isEmpty == false) ? normalizedURL : nil
 
@@ -242,7 +288,7 @@ final class NowPlayingController: NSObject {
                 }
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard let self, self.isSetUp, self.artworkURLString == targetURLStr else { return }
+                    guard let self, self.isSetUp, self.isCurrentOwner, self.artworkURLString == targetURLStr else { return }
                     self.artwork = result
                     self.artworkTask = nil
                     var updated = self.lastInfo
@@ -280,13 +326,23 @@ final class NowPlayingController: NSObject {
     func clear() {
         artworkTask?.cancel()
         artworkTask = nil
+        // Only the current owner may disable the shared commands and wipe
+        // Now Playing info; a stale session clearing after a new session
+        // set up just removes its own targets.
+        let wasOwner = isCurrentOwner
         for (command, token) in registeredTargets {
             command.removeTarget(token)
-            command.isEnabled = false
+            if wasOwner {
+                command.isEnabled = false
+            }
         }
         registeredTargets.removeAll()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        MPNowPlayingInfoCenter.default().playbackState = .stopped
+        if wasOwner {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().playbackState = .stopped
+            Self.currentOwnerGeneration = nil
+        }
+        ownershipGeneration = nil
         isSetUp = false
         artwork = nil
         artworkURLString = nil

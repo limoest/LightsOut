@@ -215,13 +215,18 @@ enum SubtitleParser {
             .replacingOccurrences(of: ",", with: ".")
         let parts = cleaned.split(separator: ":")
         guard parts.count == 2 || parts.count == 3 else { return nil }
+        // Double("nan")/Double("inf") parse successfully, and negative
+        // components would yield negative cue times; reject both so a
+        // malformed cue can't poison sorting or cue lookup.
+        let values = parts.map { Double($0) }
+        guard values.allSatisfy({ $0?.isFinite == true && ($0 ?? -1) >= 0 }) else { return nil }
+        let total: Double
         if parts.count == 3 {
-            guard let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]) else { return nil }
-            return h * 3600 + m * 60 + s
+            total = (values[0] ?? 0) * 3600 + (values[1] ?? 0) * 60 + (values[2] ?? 0)
         } else {
-            guard let m = Double(parts[0]), let s = Double(parts[1]) else { return nil }
-            return m * 60 + s
+            total = (values[0] ?? 0) * 60 + (values[1] ?? 0)
         }
+        return total.isFinite && total >= 0 ? total : nil
     }
 
     private static func splitCommaPreservingLast(_ str: String, maxParts: Int) -> [String] {
@@ -254,7 +259,8 @@ enum DanmakuXMLParser {
             guard let pRange = Range(match.range(at: 1), in: text),
                   let tRange = Range(match.range(at: 2), in: text) else { continue }
             let attrs = text[pRange].split(separator: ",")
-            guard let time = attrs.first.flatMap({ Double($0) }) else { continue }
+            guard let time = attrs.first.flatMap({ Double($0) }),
+                  time.isFinite, time >= 0 else { continue }
             let rawMode = attrs.count > 1 ? (Int(attrs[1]) ?? 1) : 1
             // Mode 7/8/9 are Bilibili positioned/script/BAS JSON payloads, not plain text.
             if rawMode >= 7 { continue }

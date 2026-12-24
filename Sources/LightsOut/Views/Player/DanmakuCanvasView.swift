@@ -175,7 +175,7 @@ struct DanmakuCanvasView: View {
     }
 
     private func activeComments(at time: Double, canvasSize: CGSize) -> [PositionedComment] {
-        guard canvasSize.width > 0, canvasSize.height > 0 else { return [] }
+        guard time.isFinite, canvasSize.width > 0, canvasSize.height > 0 else { return [] }
         let scrollDuration = max(3.0, config.speedSeconds)
         let fixedDuration = 4.2
         let lineHeight = max(24.0, config.fontSize * 1.48)

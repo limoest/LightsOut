@@ -186,6 +186,43 @@ struct LightsOutApp: App {
 /// files (with a toast), sorts naturally (EP2 before EP10) into an
 /// episode list and starts playback with resume.
 enum LocalVideoOpener {
+    /// Latest Finder/Dock/drop open that arrived while a modal sheet
+    /// (login / onboarding / update notes) was presented. Playback must
+    /// not start behind the sheet, and dismissing a login or onboarding
+    /// sheet out from under the user would lose their place, so the open
+    /// is queued instead and flushed by ContentView once no sheet remains.
+    /// A newer open replaces the queued one (latest wins).
+    @MainActor private static var queuedURLs: [URL] = []
+    @MainActor private static var queuedFlushTask: Task<Void, Never>?
+
+    @MainActor
+    private static func hasModalSheet(_ store: AppStore) -> Bool {
+        store.isQuarkLoginPresented
+            || store.driveLoginProvider != nil
+            || store.isDoubanLoginPresented
+            || store.isOnboardingPresented
+            || store.isUpdateNotesPresented
+    }
+
+    /// Called by ContentView when the last modal sheet dismisses. Waits a
+    /// beat first: some flows chain sheets with a short gap (onboarding
+    /// dismisses, then presents the Quark login ~320 ms later), and
+    /// flushing into that gap would put playback under the next sheet.
+    /// If a sheet is (again) presented when the wait ends, the open stays
+    /// queued for the next dismissal.
+    @MainActor
+    static func scheduleQueuedPlayback(store: AppStore) {
+        guard !queuedURLs.isEmpty else { return }
+        queuedFlushTask?.cancel()
+        queuedFlushTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, !queuedURLs.isEmpty, !hasModalSheet(store) else { return }
+            let urls = queuedURLs
+            queuedURLs = []
+            open(urls: urls, store: store)
+        }
+    }
+
     static let supportedExtensions: Set<String> = [
         "mp4", "mkv", "mov", "avi", "webm", "ts", "m2ts",
         "m4v", "flv", "wmv", "mpg", "mpeg",
@@ -207,8 +244,14 @@ enum LocalVideoOpener {
         // Keep security-scoped access for the whole playback; the app is
         // not sandboxed today, but Finder-opened files stay readable if
         // that ever changes. Intentionally never balanced with stop.
+        // Started before queueing so a queued open stays readable.
         for url in supported {
             _ = url.startAccessingSecurityScopedResource()
+        }
+        if hasModalSheet(store) {
+            queuedURLs = supported
+            store.showToast("已收到视频，关闭当前窗口后自动播放")
+            return true
         }
         let urls = supported.sorted {
             $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending

@@ -14,6 +14,12 @@ final class AppStore {
     var isOnboardingPresented: Bool = false
     var onboardingIsUpdateMode: Bool = false
     var isSyncingDouban: Bool = false
+    /// Subjects with a mark/unmark write (plus its verification re-read)
+    /// in flight. One at a time, and mutually exclusive with
+    /// `isSyncingDouban`, so a sync or a second mark can never race the
+    /// write-then-verify sequence or double-submit the same subject.
+    private(set) var doubanMarkingSubjectIDs: Set<String> = []
+    var isMarkingDouban: Bool { !doubanMarkingSubjectIDs.isEmpty }
     var isSyncingICloud: Bool = false
     var isCheckingUpdate: Bool = false
     var availableUpdate: GitHubReleaseInfo?
@@ -111,11 +117,12 @@ final class AppStore {
 
         reloadSecretsFromKeychain()
         seedEditableEndpointsIfNeeded()
-        Task { [weak self] in
-            await QuarkClient.shared.setCookieRefreshHandler { refreshed in
-                Task { @MainActor [weak self] in
-                    guard let self, self.hasQuarkCookie else { return }
-                    self.saveQuarkCookie(refreshed)
+        let store = self
+        Task {
+            await QuarkClient.shared.setCookieRefreshHandler { [weak store] refreshed in
+                Task { @MainActor in
+                    guard let store, store.hasQuarkCookie else { return }
+                    store.saveQuarkCookie(refreshed)
                 }
             }
         }
@@ -286,6 +293,10 @@ final class AppStore {
 
     func syncDoubanAll() async {
         guard !isSyncingDouban else { return }
+        guard !isMarkingDouban else {
+            showToast("正在标记豆瓣，请稍等一下再同步", isError: true, verbatim: true)
+            return
+        }
         isSyncingDouban = true
         defer { isSyncingDouban = false }
         let service = DoubanService()
@@ -304,6 +315,244 @@ final class AppStore {
             AppLog.failure(.metadata, "豆瓣同步", error)
             showToast(error.localizedDescription, isError: true)
         }
+    }
+
+    // MARK: - Douban mark / unmark (writes back to the user's Douban)
+
+    /// The synced entry for an item, matched by numeric subject id so a
+    /// hot-list item (`douban-hot-tv-123`) finds its marked entry
+    /// (`douban-123`). Falls back to exact id for non-Douban items.
+    func doubanEntry(for item: MediaItem) -> DoubanEntry? {
+        if let subjectID = DoubanService.extractSubjectID(from: item.id) {
+            return doubanEntries.first {
+                DoubanService.extractSubjectID(from: $0.item.id) == subjectID
+            }
+        }
+        return doubanEntries.first { $0.id == item.id }
+    }
+
+    func markDouban(item: MediaItem, to status: DoubanStatus) async {
+        await performDoubanMark(item: item, target: status)
+    }
+
+    func markDouban(entry: DoubanEntry, to status: DoubanStatus) async {
+        await performDoubanMark(item: entry.item, target: status)
+    }
+
+    func unmarkDouban(item: MediaItem) async {
+        await performDoubanMark(item: item, target: nil)
+    }
+
+    func unmarkDouban(entry: DoubanEntry) async {
+        await performDoubanMark(item: entry.item, target: nil)
+    }
+
+    /// Warning shown before unmarking, naming the title and spelling out
+    /// that the mark also leaves the user's Douban account — plus, when
+    /// present, that their rating / short comment likely go with it.
+    static func doubanUnmarkWarning(for entry: DoubanEntry) -> String {
+        var text = "这会同时把《\(entry.item.title)》从你的豆瓣账号里移除"
+            + "（现在是「\(entry.status.displayName)」），不只是删掉关灯里的这一条。"
+        var extras: [String] = []
+        if let rating = entry.userRating, rating > 0 {
+            extras.append("打过 \(String(format: "%.0f", rating)) 分")
+        }
+        if let comment = entry.comment, !comment.isEmpty {
+            extras.append("写过短评")
+        }
+        if !extras.isEmpty {
+            text += "\n\n你给它\(extras.joined(separator: "、"))，"
+                + "取消标记后，豆瓣那边的评分和短评很可能也会一起没掉。"
+        }
+        return text
+    }
+
+    /// Strict order, never local-first: gate (numeric id, not syncing /
+    /// marking, logged in) → write to Douban → only on acceptance update
+    /// the local list and toast → strict verification re-read in the
+    /// background. Any write failure leaves local data exactly as it was;
+    /// there is no silent local-only delete. The marking lock is held
+    /// through verification so sync / another mark cannot race the adopt.
+    private func performDoubanMark(item: MediaItem, target: DoubanStatus?) async {
+        guard let subjectID = DoubanService.extractSubjectID(from: item.id) else {
+            showToast("这条没有豆瓣编号，没法同步标记", isError: true, verbatim: true)
+            return
+        }
+        guard !isSyncingDouban else {
+            showToast("正在同步豆瓣，请稍等一下再标记", isError: true, verbatim: true)
+            return
+        }
+        guard !isMarkingDouban else {
+            showToast("正在处理上一条豆瓣标记，请稍等一下", isError: true, verbatim: true)
+            return
+        }
+        guard hasDoubanCookie, let cookie = doubanCookie, !cookie.isEmpty else {
+            showToast("请先登录豆瓣，再标记", isError: true, verbatim: true)
+            return
+        }
+        let existing = doubanEntry(for: item)
+        if let target, existing?.status == target {
+            showToast("已经是「\(target.displayName)」了")
+            return
+        }
+        if target == nil, existing == nil {
+            showToast("这条还没有豆瓣标记")
+            return
+        }
+
+        doubanMarkingSubjectIDs.insert(subjectID)
+        defer { doubanMarkingSubjectIDs.remove(subjectID) }
+
+        // A synced entry's kind is authoritative (movie vs tv); a hot-list
+        // item's kind says the same. Anime / documentary / variety marks
+        // sync back as series or movie, so `.series` is the only tv signal.
+        let isTV = (existing?.item.kind ?? item.kind) == .series
+        let action: DoubanMarkAction = target.map(DoubanMarkAction.mark) ?? .unmark
+        let service = DoubanService()
+        do {
+            try await service.markSubject(
+                subjectID: subjectID,
+                isTV: isTV,
+                action: action,
+                cookie: cookie
+            )
+        } catch is CancellationError {
+            showToast("标记已取消，本地没有改动", isError: true, verbatim: true)
+            return
+        } catch let error as DoubanError {
+            // No AppLog.failure here: a rejection message is server text
+            // and must not land in the diagnostic log. The service already
+            // logged action + subject id + HTTP status.
+            switch error {
+            case .incompleteLogin:
+                showToast("登录信息不完整，请重新登录豆瓣后再标记", isError: true, verbatim: true)
+            case .authExpired:
+                showToast("豆瓣登录状态已失效，请重新登录后再标记", isError: true, verbatim: true)
+            case .verificationRequired:
+                showToast(
+                    "豆瓣触发了访问验证，请在登录窗口中手动完成验证后再试（本地没有改动）",
+                    isError: true, verbatim: true
+                )
+            case let .markRejected(message):
+                showToast(
+                    message.isEmpty ? "豆瓣没接受这次标记，请稍后再试" : "豆瓣没接受这次标记：\(message)",
+                    isError: true, verbatim: true
+                )
+            case .networkFailure:
+                showToast("标记失败，网络不通，请稍后再试（本地没有改动）", isError: true, verbatim: true)
+            case .missingUserIDOrCookie:
+                showToast("请先登录豆瓣，再标记", isError: true, verbatim: true)
+            case .invalidSubjectID:
+                showToast("这条没有豆瓣编号，没法同步标记", isError: true, verbatim: true)
+            case .emptyOrPrivate:
+                showToast("标记失败，网络不通，请稍后再试（本地没有改动）", isError: true, verbatim: true)
+            }
+            return
+        } catch {
+            showToast("标记失败，网络不通，请稍后再试（本地没有改动）", isError: true, verbatim: true)
+            return
+        }
+
+        // Douban accepted: now, and only now, mirror it locally.
+        doubanEntries = DoubanService.entriesAfterMark(
+            doubanEntries,
+            item: item,
+            subjectID: subjectID,
+            target: target,
+            markedDateText: Self.doubanMarkedDateText()
+        )
+        recomputeDoubanProfileCounts()
+        if let target {
+            showToast("已标为「\(target.displayName)」")
+        } else {
+            showToast("已取消豆瓣标记")
+        }
+
+        await verifyDoubanMark(
+            service: service,
+            subjectID: subjectID,
+            target: target,
+            action: action,
+            cookie: cookie
+        )
+    }
+
+    /// Strict re-read after an accepted write. Match: adopt server truth
+    /// quietly (fresh rating / comment / marked date included). Mismatch:
+    /// warn and still adopt server truth. Read failure: keep the local
+    /// mirror and ask for a manual sync — never roll back on a guess,
+    /// and never let the ordinary sync's keep-old-data-on-failure path
+    /// masquerade as a successful verification.
+    private func verifyDoubanMark(
+        service: DoubanService,
+        subjectID: String,
+        target: DoubanStatus?,
+        action: DoubanMarkAction,
+        cookie: String
+    ) async {
+        // Give Douban a beat to make the write visible in the list API.
+        try? await Task.sleep(for: .milliseconds(700))
+        do {
+            let outcome = try await service.fetchAllInterests(
+                userID: settings.doubanUserID.isEmpty ? nil : settings.doubanUserID,
+                cookie: cookie,
+                forVerification: true
+            )
+            let matches = DoubanService.verificationMatches(
+                entries: outcome.entries,
+                subjectID: subjectID,
+                target: target
+            )
+            var adoptedProfile = outcome.profile
+            if let existing = doubanProfile, existing.userID == adoptedProfile.userID,
+               adoptedProfile.nickname == "豆瓣用户 \(adoptedProfile.userID)" {
+                // Summary fetch fell back to a placeholder name; keep the
+                // nickname / avatar the last full sync learned.
+                adoptedProfile.nickname = existing.nickname
+                adoptedProfile.avatarURL = adoptedProfile.avatarURL ?? existing.avatarURL
+            }
+            doubanEntries = outcome.entries
+            doubanProfile = adoptedProfile
+            if settings.doubanUserID.isEmpty {
+                settings.doubanUserID = outcome.profile.userID
+            }
+            if !matches {
+                AppLog.record(
+                    .metadata, .warning,
+                    "豆瓣标记校验不一致 action=\(action.apiValue) subject=\(subjectID)"
+                )
+                showToast(
+                    "豆瓣那边的状态和刚才不一样，已按豆瓣那边刷新",
+                    isError: true, verbatim: true
+                )
+            }
+        } catch {
+            AppLog.record(
+                .metadata, .warning,
+                "豆瓣标记校验未完成 action=\(action.apiValue) subject=\(subjectID)"
+            )
+            showToast(
+                "已提交给豆瓣，但没确认成功，请点「同步豆瓣」看一下",
+                isError: true, verbatim: true
+            )
+        }
+    }
+
+    private func recomputeDoubanProfileCounts() {
+        guard var profile = doubanProfile else { return }
+        profile.wishCount = doubanEntries.filter { $0.status == .wish }.count
+        profile.watchingCount = doubanEntries.filter { $0.status == .watching }.count
+        profile.watchedCount = doubanEntries.filter { $0.status == .watched }.count
+        doubanProfile = profile
+    }
+
+    /// Server `create_time` shape ("2026-10-01 22:00:00") so a freshly
+    /// inserted entry sorts as most recent until verification replaces it.
+    private static func doubanMarkedDateText() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: Date())
     }
 
     func saveQuarkCookie(_ cookie: String) {
@@ -807,9 +1056,13 @@ final class AppStore {
         settings.recentSearches = updated
     }
 
-    func showToast(_ message: String, isError: Bool = false) {
+    /// `verbatim` keeps an already-plain-Chinese error message exact
+    /// (Douban mark results), instead of running it through the generic
+    /// English-error mapper, which would rewrite e.g. a server message
+    /// that happens to contain "403".
+    func showToast(_ message: String, isError: Bool = false, verbatim: Bool = false) {
         toastTask?.cancel()
-        let display = isError ? Self.friendlyErrorMessage(message) : message
+        let display = isError && !verbatim ? Self.friendlyErrorMessage(message) : message
         toastMessage = ToastItem(message: display, isError: isError)
         // Errors stay ~5s so they can actually be read; success is brief.
         let seconds = isError ? 5.0 : 2.6

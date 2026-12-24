@@ -19,6 +19,15 @@ struct ContentView: View {
         store.isSearchPresented || store.selectedMediaDetail != nil
     }
 
+    /// Any modal `.sheet` currently presented over the main window.
+    private var hasModalSheet: Bool {
+        store.isQuarkLoginPresented
+            || store.driveLoginProvider != nil
+            || store.isDoubanLoginPresented
+            || store.isOnboardingPresented
+            || store.isUpdateNotesPresented
+    }
+
     private var overlayFade: Animation {
         reduceMotion ? .easeInOut(duration: 0.18) : .easeInOut(duration: 0.26)
     }
@@ -47,6 +56,12 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .opacity(store.activePlayback == nil ? 1 : 0)
             .allowsHitTesting(!hasOverlay && store.activePlayback == nil)
+            // Disabled (not just hit-test/AX hidden) so hidden stage controls
+            // also leave the keyboard focus order while an overlay or the
+            // player is up. Any disabled greying lands under the overlay
+            // scrim (or at opacity 0 during playback), so it is not visible
+            // as a state change on the page itself.
+            .disabled(hasOverlay || store.activePlayback != nil)
             .accessibilityHidden(hasOverlay || store.activePlayback != nil)
             .animation(.easeInOut(duration: 0.24), value: store.selectedTab)
             .animation(overlayFade, value: hasOverlay)
@@ -66,6 +81,9 @@ struct ContentView: View {
                 .opacity(hasOverlay ? 0.0 : 1.0)
                 .offset(y: hasOverlay && !reduceMotion ? 10 : 0)
                 .allowsHitTesting(!hasOverlay)
+                // Out of the keyboard focus order while faded out (opacity 0
+                // also hides any disabled greying).
+                .disabled(hasOverlay)
                 .accessibilityHidden(hasOverlay)
                 .animation(overlayFade, value: hasOverlay)
             }
@@ -108,6 +126,7 @@ struct ContentView: View {
                         )
                 }
                 .allowsHitTesting(store.isSearchPresented)
+                .disabled(store.activePlayback != nil)
                 .transition(.opacity)
                 .zIndex(20)
             }
@@ -134,6 +153,7 @@ struct ContentView: View {
                     )
                 }
                 .allowsHitTesting(store.selectedMediaDetail != nil)
+                .disabled(store.activePlayback != nil)
                 .transition(.opacity)
                 .zIndex(30)
             }
@@ -218,6 +238,13 @@ struct ContentView: View {
         }
         .onChange(of: hasOverlay, initial: true) { _, active in
             updateEscapeMonitor(active: active)
+        }
+        .onChange(of: hasModalSheet) { _, presented in
+            // A Finder/Dock open that arrived behind a modal sheet was
+            // queued by LocalVideoOpener; start it once the sheet is gone.
+            if !presented {
+                LocalVideoOpener.scheduleQueuedPlayback(store: store)
+            }
         }
         .onAppear {
             guard !didRestoreTab else { return }
@@ -314,6 +341,10 @@ struct ContentView: View {
         content()
             .opacity(isSelected ? 1 : 0)
             .allowsHitTesting(isSelected)
+            // Unselected tabs stay mounted for state, but must not remain
+            // reachable by keyboard focus or VoiceOver. Opacity 0 hides any
+            // disabled greying on the hidden page.
+            .disabled(!isSelected)
             .accessibilityHidden(!isSelected)
             .zIndex(isSelected ? 1 : 0)
     }

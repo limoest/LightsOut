@@ -77,6 +77,13 @@ struct SpotlightSearchOverlay: View {
     }
 
     var body: some View {
+        // Cap the panel by the available window height: header + switcher /
+        // banner / filter rows + a fixed 420 body overflowed the 600 pt
+        // minimum window height. The body area (a ScrollView in every
+        // state) absorbs the squeeze; chrome rows keep their size.
+        GeometryReader { proxy in
+            let panelMaxHeight = max(300, proxy.size.height - 88)
+            let bodyMaxHeight = min(420, max(160, panelMaxHeight - 220))
         VStack(spacing: 0) {
                 // Search header
                 HStack(spacing: 12) {
@@ -281,7 +288,7 @@ struct SpotlightSearchOverlay: View {
                             .font(.system(size: 13))
                             .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
                     }
-                    .frame(maxWidth: .infinity, minHeight: 320, maxHeight: 320)
+                    .frame(maxWidth: .infinity, minHeight: min(320, bodyMaxHeight), maxHeight: min(320, bodyMaxHeight))
                     .transition(.opacity)
                 } else if !filteredResults.isEmpty {
                     ScrollViewReader { proxy in
@@ -308,7 +315,7 @@ struct SpotlightSearchOverlay: View {
                         }
                     }
                     }
-                    .frame(maxHeight: 420)
+                    .frame(maxHeight: bodyMaxHeight)
                     .transition(.opacity)
                 } else if hasSearched {
                     ScrollView {
@@ -352,7 +359,7 @@ struct SpotlightSearchOverlay: View {
                             .frame(maxWidth: .infinity)
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 280, maxHeight: 380)
+                    .frame(maxWidth: .infinity, minHeight: min(280, bodyMaxHeight), maxHeight: min(380, bodyMaxHeight))
                     .transition(.opacity)
                 } else {
                     ScrollView {
@@ -413,7 +420,7 @@ struct SpotlightSearchOverlay: View {
                         }
                         .padding(18)
                     }
-                    .frame(maxHeight: 420)
+                    .frame(maxHeight: bodyMaxHeight)
                     .transition(.opacity)
                 }
                 }
@@ -424,6 +431,7 @@ struct SpotlightSearchOverlay: View {
             .containerRelativeFrame(.horizontal) { length, _ in
                 min(700, max(300, length - 64))
             }
+            .frame(maxHeight: panelMaxHeight)
             .background {
                 // Single tinted layer (no material buried under an opaque
                 // overlay); fully opaque under Reduce Transparency.
@@ -446,6 +454,8 @@ struct SpotlightSearchOverlay: View {
             .shadow(color: Color.black.opacity(scheme == .dark ? 0.55 : 0.22), radius: 38, y: 18)
             .padding(.horizontal, 28)
             .padding(.bottom, 40)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
         .onAppear {
             if !store.pendingSearchQuery.isEmpty {
                 query = store.pendingSearchQuery
@@ -460,6 +470,9 @@ struct SpotlightSearchOverlay: View {
             }
         }
         .onKeyPress(.escape) {
+            // While an IME composition is in flight, Esc cancels the
+            // composition/candidates — it must not close the overlay.
+            guard !isComposingText else { return .ignored }
             dismiss()
             return .handled
         }

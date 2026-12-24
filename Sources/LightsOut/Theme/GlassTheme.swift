@@ -60,10 +60,14 @@ private final class RemoteImageCache {
         if let hit = image(for: raw) {
             return hit
         }
-        if let task = inFlight[raw] {
-            return await task.value
-        }
         let startEpoch = cacheEpoch
+        if let task = inFlight[raw] {
+            let result = await task.value
+            // A clear during the download invalidates the result for
+            // joiners too, not just for the cache.
+            guard startEpoch == cacheEpoch, !task.isCancelled else { return nil }
+            return result
+        }
         let task = Task<NSImage?, Never>.detached(priority: .utility) {
             await RemoteImageFetcher.download(from: raw)
         }
@@ -72,7 +76,11 @@ private final class RemoteImageCache {
         if inFlight[raw] == task {
             inFlight[raw] = nil
         }
-        if let result, startEpoch == cacheEpoch, !task.isCancelled {
+        // Discard (don't cache, don't hand to the view) a download that
+        // finished after clearAll() bumped the epoch; the view's task key
+        // includes the epoch, so it re-fetches under the new epoch.
+        guard startEpoch == cacheEpoch, !task.isCancelled else { return nil }
+        if let result {
             store(result, for: raw)
         }
         return result
@@ -91,9 +99,13 @@ private final class RemoteImageCache {
         if let hit = cachedBlurredImage(key: key, radius: radius) {
             return hit
         }
+        let startEpoch = cacheEpoch
         let blurred = await Task.detached(priority: .utility) {
             Self.makeBlurredImage(from: source, radius: radius)
         }.value
+        // Cleared while blurring: don't refill the blurred cache, and
+        // hand back the source so no pre-clear artwork is displayed.
+        guard startEpoch == cacheEpoch else { return source }
         guard let blurred else { return source }
         blurredCache.setObject(
             blurred,
@@ -665,7 +677,10 @@ struct PosterArtworkView: View {
     @State private var failedKey: String?
 
     private var artworkKey: String {
-        "\(urlString ?? "")|\(fallbackURLString ?? "")"
+        // Includes the cache epoch like CachedPosterImage/PreBlurredArtworkView:
+        // after a manual cache clear, a stale loaded/failed key must not
+        // suppress the placeholder or mark the re-fetch as already done.
+        "\(urlString ?? "")|\(fallbackURLString ?? "")|\(RemoteImageCache.shared.cacheEpoch)"
     }
 
     private var hasURL: Bool {

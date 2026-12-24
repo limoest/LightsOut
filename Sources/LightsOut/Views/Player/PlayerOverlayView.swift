@@ -102,6 +102,14 @@ struct PlayerOverlayView: View {
     @State private var autoMatchGeneration: Int = 0
     @State private var autoMatchDanmakuTask: Task<Void, Never>?
     @State private var autoMatchSubtitleTask: Task<Void, Never>?
+    /// Own counters for manual danmaku/subtitle search & load, mirroring
+    /// autoMatchGeneration: each manual operation captures its counter
+    /// (plus autoMatchGeneration and the item/episode identity) and only
+    /// assigns results / toasts if all still match, so a slow manual load
+    /// can't land on the wrong episode after a switch, block that
+    /// episode's auto-match, or toast after the player closed.
+    @State private var manualDanmakuGeneration: Int = 0
+    @State private var manualSubtitleGeneration: Int = 0
 
     // Subtitle state
     @State private var subtitleEnabled: Bool = true
@@ -597,7 +605,10 @@ struct PlayerOverlayView: View {
                             isSeeking = false
                             seek(to: target)
                         }
-                    }
+                    },
+                    accessibilityLabelText: "播放进度",
+                    accessibilityValueText: "\(WatchRecord.formatTime(isSeeking ? seekDraft : currentTime)) / \(WatchRecord.formatTime(duration))",
+                    accessibilityStep: 10
                 )
                 .disabled(duration <= 0)
                 .frame(height: 18)
@@ -701,7 +712,10 @@ struct PlayerOverlayView: View {
                         range: 0...1,
                         fillColor: .white,
                         trackHeight: 3.5,
-                        thumbSize: 10
+                        thumbSize: 10,
+                        accessibilityLabelText: "音量",
+                        accessibilityValueText: isMuted || volume == 0 ? "静音" : "\(Int((volume * 100).rounded()))%",
+                        accessibilityStep: 0.1
                     )
                     .frame(width: 78, height: 18)
                 }
@@ -1169,8 +1183,17 @@ struct PlayerOverlayView: View {
 
         guard let res = session.currentResolution,
               let url = URL(string: res.url) else {
+            // Stop whatever was playing before (previous episode/line):
+            // leaving the old item in place would keep it playing under
+            // the new episode and record its progress against it. This
+            // also covers a manual line switch to an invalid URL, which
+            // goes through this same path.
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            isPlaying = false
             playbackError = "当前线路没有返回有效的播放地址。"
             isBuffering = false
+            updateNowPlaying()
             return
         }
 
@@ -1356,8 +1379,16 @@ struct PlayerOverlayView: View {
             saveProgress(syncStore: true)
         } else {
             wantsToPlay = true
-            player.playImmediately(atRate: playbackRate)
             isPlaying = true
+            if duration > 0, duration.isFinite, currentTime >= duration - 0.5 {
+                // Replay after the item ended: seek back to the start
+                // first (seek's completion resumes playback because
+                // wantsToPlay/isPlaying are already true). Playing
+                // directly at the end would just end again.
+                seek(to: 0)
+            } else {
+                player.playImmediately(atRate: playbackRate)
+            }
         }
         showHUD(icon: isPlaying ? "play.fill" : "pause.fill")
         updateNowPlaying()
@@ -1636,6 +1667,13 @@ struct PlayerOverlayView: View {
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
         }
+        // Capture the context the drop was made in; if the episode
+        // switches (autoMatchGeneration bumps) or the player closes
+        // before the file is parsed, the result is discarded instead of
+        // landing on the wrong episode or toasting after close.
+        let autoGeneration = autoMatchGeneration
+        let itemID = session.item.id
+        let episodeID = session.episode?.id
         provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
             let url: URL?
             if let data = item as? Data {
@@ -1647,10 +1685,28 @@ struct PlayerOverlayView: View {
             }
             guard let url else { return }
             Task { @MainActor in
+                guard manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID) else { return }
+                // The drop is the user's latest manual action for its
+                // channel, so it supersedes any in-flight manual
+                // search/load of that channel.
+                let ext = url.pathExtension.lowercased()
+                let isSubtitleFile = ["srt", "ass", "ssa", "vtt"].contains(ext)
+                let isDanmakuFile = ext == "xml" || ext == "json"
+                if isSubtitleFile {
+                    manualSubtitleGeneration += 1
+                    isSearchingSubtitles = false
+                }
+                if isDanmakuFile {
+                    manualDanmakuGeneration += 1
+                    isSearchingDanmaku = false
+                }
+                let danmakuGeneration = manualDanmakuGeneration
+                let subtitleGeneration = manualSubtitleGeneration
                 let result = await Self.loadDroppedFile(at: url)
-                guard !isTornDown else { return }
+                guard manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID) else { return }
                 switch result {
                 case let .subtitle(fileName, ext, cues):
+                    guard subtitleGeneration == manualSubtitleGeneration else { return }
                     guard !cues.isEmpty else {
                         store.showToast("未能从「\(fileName)」解析到有效字幕", isError: true)
                         return
@@ -1667,6 +1723,7 @@ struct PlayerOverlayView: View {
                     subtitleStatusText = "已加载字幕：\(fileName)（\(cues.count) 行）"
                     store.showToast("已加载字幕：\(fileName)（\(cues.count) 行）")
                 case let .danmaku(fileName, parsed):
+                    guard danmakuGeneration == manualDanmakuGeneration else { return }
                     guard !parsed.isEmpty else {
                         store.showToast("未能从「\(fileName)」解析到有效弹幕", isError: true)
                         return
@@ -1720,19 +1777,23 @@ struct PlayerOverlayView: View {
             store.showToast("当前没有可用播放地址", isError: true)
             return
         }
-        let outcome = ExternalPlayerLauncher.open(
+        let outcome = ExternalPlayerLauncher.openWithOutcome(
             urlString: urlStr,
             preferredAppPath: store.settings.externalPlayerAppPath,
             headers: session.currentResolution?.headers ?? [:]
         )
         switch outcome {
-        case let .success(appName):
+        case let .success(result):
             wantsToPlay = false
             player.pause()
             isPlaying = false
             isBuffering = false
             updateNowPlaying()
-            store.showToast("已交给「\(appName)」打开")
+            if result.droppedHeaders {
+                store.showToast("已交给「\(result.appName)」打开，但该播放器不支持转发登录信息，可能无法播放", isError: true)
+            } else {
+                store.showToast("已交给「\(result.appName)」打开")
+            }
         case .failure(.cancelled):
             break
         case let .failure(err):

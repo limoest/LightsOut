@@ -272,7 +272,10 @@ nonisolated struct DanmakuService {
                   !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let p = dict["p"] as? String else { continue }
             let parts = p.split(separator: ",")
-            guard let time = parts.first.flatMap({ Double($0) }) else { continue }
+            // Reject NaN/inf/negative timestamps: they poison the sort
+            // order and the canvas binary search downstream.
+            guard let time = parts.first.flatMap({ Double($0) }),
+                  time.isFinite, time >= 0 else { continue }
             let modeRaw = parts.count > 1 ? (Int(parts[1]) ?? 1) : 1
             // Skip Bilibili advanced script/JSON danmaku modes (>= 7).
             if modeRaw >= 7 { continue }
