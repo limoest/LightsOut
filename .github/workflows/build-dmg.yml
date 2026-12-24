@@ -35,6 +35,11 @@ jobs:
           ./scripts/build_dmg.sh
           ls -lh dist/
           file dist/关灯.app/Contents/MacOS/LightsOut
+          # build_dmg.sh names the DMG after the runner arch (x86_64 on the
+          # Intel pool) but the binary inside is cross-compiled arm64.
+          for f in dist/*-x86_64.dmg; do
+            [ -e "$f" ] && mv "$f" "${f%-x86_64.dmg}-arm64.dmg"
+          done
           # Test-branch builds get a dated test name; a dispatch on main
           # keeps the formal LightsOut-v<version>-arm64.dmg name for releases.
           if [ "${{ github.ref_name }}" != "main" ]; then
