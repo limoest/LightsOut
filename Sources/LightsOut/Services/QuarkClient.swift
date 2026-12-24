@@ -646,14 +646,14 @@ actor QuarkClient {
         // to roughly halve playback start latency.
         async let directOutcome: (resolution: PlayableResolution?, error: String?) = {
             do {
-                let rawJSON = try await fetchJSON(
+                let rawJSON = try await fetchJSONBox(
                     urlString: "\(Self.driveBase)/file/download?pr=ucpro&fr=pc",
                     method: "POST",
                     body: ["fids": [fileID]],
                     cookie: cookie
                 )
-                try Self.ensureSuccess(rawJSON)
-                if let dataArr = rawJSON["data"] as? [[String: Any]],
+                try Self.ensureSuccess(rawJSON.json)
+                if let dataArr = rawJSON.json["data"] as? [[String: Any]],
                    let first = dataArr.first,
                    let downloadURL = first["download_url"] as? String,
                    !downloadURL.isEmpty {
@@ -677,14 +677,14 @@ actor QuarkClient {
 
         async let streamOutcome: (resolutions: [PlayableResolution], error: String?) = {
             do {
-                let playJSON = try await fetchJSON(
+                let playJSON = try await fetchJSONBox(
                     urlString: "\(Self.driveBase)/file/v2/play?pr=ucpro&fr=pc",
                     method: "POST",
                     body: ["fid": fileID, "resolutions": "normal,low,high,super,2k,4k", "supports": "fmp4,m3u8"],
                     cookie: cookie
                 )
-                try Self.ensureSuccess(playJSON)
-                if let data = playJSON["data"] as? [String: Any],
+                try Self.ensureSuccess(playJSON.json)
+                if let data = playJSON.json["data"] as? [String: Any],
                    let list = data["video_list"] as? [[String: Any]],
                    !list.isEmpty {
                     let labelMap: [String: String] = [
@@ -751,6 +751,22 @@ actor QuarkClient {
     }
 
     // MARK: - Helpers
+
+    /// [String: Any] is not Sendable, so concurrent (async let) callers
+    /// outside the actor receive the JSON through this box instead of
+    /// returning the dictionary across the isolation boundary.
+    struct JSONBox: @unchecked Sendable {
+        let json: [String: Any]
+    }
+
+    private func fetchJSONBox(
+        urlString: String,
+        method: String,
+        body: [String: Any]? = nil,
+        cookie: String
+    ) async throws -> JSONBox {
+        JSONBox(json: try await fetchJSON(urlString: urlString, method: method, body: body, cookie: cookie))
+    }
 
     private func fetchJSON(
         urlString: String,
