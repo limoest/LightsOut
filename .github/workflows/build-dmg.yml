@@ -1,0 +1,33 @@
+name: Build DMG (test)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-dmg:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Swift version
+        run: swift --version
+      - name: Build DMG
+        run: |
+          export SDKROOT="$(xcrun --show-sdk-path)"
+          # build_app.sh pins the Command Line Tools SDK path used on the
+          # author's Mac; on GitHub runners use Xcode's SDK instead.
+          sed -i '' "s|export SDKROOT=.*|export SDKROOT=\"$SDKROOT\"|" scripts/build_app.sh
+          ./scripts/build_dmg.sh
+          ls -lh dist/
+          for f in dist/*.dmg; do
+            mv "$f" "dist/LightsOut-test-$(date +%Y%m%d)-arm64.dmg"
+          done
+          ls -lh dist/
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LightsOut-test-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
