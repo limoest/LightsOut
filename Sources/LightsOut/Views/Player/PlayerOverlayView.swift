@@ -1663,6 +1663,19 @@ struct PlayerOverlayView: View {
         }.value
     }
 
+    /// True only while the player still shows the item/episode a manual
+    /// operation was started for and has not been torn down. Manual
+    /// danmaku/subtitle/drop loads capture (autoMatchGeneration, itemID,
+    /// episodeID) up front and must re-check this before assigning
+    /// results or toasting, so a slow load can't land on the wrong
+    /// episode after a switch or fire after the player closed.
+    private func manualContextIsCurrent(autoGeneration: Int, itemID: String, episodeID: String?) -> Bool {
+        !isTornDown
+            && autoGeneration == autoMatchGeneration
+            && session.item.id == itemID
+            && session.episode?.id == episodeID
+    }
+
     private func handleDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
@@ -2584,6 +2597,9 @@ private struct PlayerCapsuleSlider: View {
     var trackHeight: CGFloat = 4
     var thumbSize: CGFloat = 12
     var onEditingChanged: (Bool) -> Void = { _ in }
+    var accessibilityLabelText: String? = nil
+    var accessibilityValueText: String? = nil
+    var accessibilityStep: Double? = nil
 
     @State private var isDragging = false
     @State private var isHovered = false
@@ -2644,6 +2660,22 @@ private struct PlayerCapsuleSlider: View {
                     isDragging = false
                     onEditingChanged(false)
                 }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityLabelText ?? "")
+            .accessibilityValue(accessibilityValueText ?? "")
+            .accessibilityAdjustableAction { direction in
+                guard let step = accessibilityStep, step > 0 else { return }
+                onEditingChanged(true)
+                switch direction {
+                case .increment:
+                    value = min(range.upperBound, value + step)
+                case .decrement:
+                    value = max(range.lowerBound, value - step)
+                @unknown default:
+                    break
+                }
+                onEditingChanged(false)
             }
         }
     }
