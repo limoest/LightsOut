@@ -31,6 +31,7 @@ jobs:
           sed -i '' "s|BUILD_DIR=\"\$ROOT_DIR/.build/release\"|BUILD_DIR=\"\$ROOT_DIR/.build/arm64-apple-macosx/release\"|" scripts/build_app.sh
           grep -n "swift build" scripts/build_app.sh
           grep -n "BUILD_DIR=" scripts/build_app.sh
+          chmod +x scripts/build_dmg.sh scripts/build_app.sh
           ./scripts/build_dmg.sh
           ls -lh dist/
           file dist/关灯.app/Contents/MacOS/LightsOut
