@@ -83,9 +83,12 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
         _ controller: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
+        // AVKit's completion handler is safe to call from any queue and
+        // must be called exactly once; it just isn't typed @Sendable.
+        nonisolated(unsafe) let handler = completionHandler
         Task { @MainActor in
             onRestoreUserInterface?()
-            completionHandler(true)
+            handler(true)
         }
     }
 

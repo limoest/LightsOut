@@ -1191,6 +1191,7 @@ struct MediaDetailSheet: View {
             return
         }
 
+        let generation = sheetGeneration
         isCheckingLines = true
         defer { isCheckingLines = false }
         var deadFound = 0
@@ -1230,7 +1231,10 @@ struct MediaDetailSheet: View {
             }
         }
 
-        guard !Task.isCancelled else { return }
+        // Sheet closed mid-check: keep the verified/invalid URL caches
+        // (they are store-level and still true), but don't toast or
+        // change selection from beyond the grave.
+        guard !Task.isCancelled, isStillPresented(generation: generation) else { return }
         if let firstAliveID {
             selectedLineID = firstAliveID
             statusError = nil

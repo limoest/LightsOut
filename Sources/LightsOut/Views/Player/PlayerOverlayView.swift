@@ -2028,15 +2028,19 @@ struct PlayerOverlayView: View {
         let center = NotificationCenter.default
         fullScreenObservers = [
             center.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: nil, queue: .main) { notification in
+                // Notification is not Sendable; carry only the window's
+                // identity across and resolve it back on the main actor.
+                let windowID = (notification.object as? NSWindow).map(ObjectIdentifier.init)
                 MainActor.assumeIsolated {
-                    let notifWindow = notification.object as? NSWindow
+                    let notifWindow = windowID.flatMap { id in NSApp.windows.first { ObjectIdentifier($0) == id } }
                     if let playerWindow, let notifWindow, notifWindow !== playerWindow { return }
                     updateTrafficLightsForFullScreen(in: notifWindow)
                 }
             },
             center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: nil, queue: .main) { notification in
+                let windowID = (notification.object as? NSWindow).map(ObjectIdentifier.init)
                 MainActor.assumeIsolated {
-                    let notifWindow = notification.object as? NSWindow
+                    let notifWindow = windowID.flatMap { id in NSApp.windows.first { ObjectIdentifier($0) == id } }
                     if let playerWindow, let notifWindow, notifWindow !== playerWindow { return }
                     setTrafficLightsHidden(false, in: notifWindow)
                 }
