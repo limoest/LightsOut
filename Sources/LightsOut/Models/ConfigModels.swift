@@ -529,15 +529,16 @@ enum AppVersionInfo {
            !bundled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return bundled
         }
-        return "1.4.2" // fallback only; see comment above
+        return "1.5.0" // fallback only; see comment above
     }()
 
     static let releaseNotes: [String] = [
-        "修复夸克分享解析出现「非法token」的问题（严格编码 Base64 参数）。",
-        "播放器支持原画格式（如 MKV）无法直解时自动切换至 4K / 2K / 超清 转码流。",
-        "播放器新增缓冲实时网速、分辨率 / 帧率 / 码率显示与杜比视界 DV 标记提示。",
-        "搜索源新增「无需认证 / 账号密码 / Token」分段切换，原生支持 PanSou 登录换取 JWT 与过期续期。",
-        "优化搜索弹窗磨砂质感、加载居中与弹幕多源自动回退（清晰提示 HTTP 403 等错误）。"
+        "播放时自动匹配弹幕与字幕（可在设置中开关），优先中英双语字幕；手动选择不再串集。",
+        "追剧页新增类型筛选：全部 / 电影 / 剧集 / 纪录片 / 动画 / 综艺。",
+        "豆瓣标记可写回：改状态 / 取消同步回豆瓣，保留已有评分、短评与标签。",
+        "修复 iCloud 同步误报与豆瓣「看过」被回退；登出后账号状态不再被同步复活。",
+        "继续观看海报自动补齐，退出播放不再覆盖刚刮好的海报。",
+        "全面打磨界面与播放体验：骨架屏、海报预加载、主题色、快捷键与本地文件打开。"
     ]
 }
 

@@ -35,9 +35,13 @@ jobs:
           ./scripts/build_dmg.sh
           ls -lh dist/
           file dist/关灯.app/Contents/MacOS/LightsOut
-          for f in dist/*.dmg; do
-            mv "$f" "dist/LightsOut-test-$(date +%Y%m%d)-arm64.dmg"
-          done
+          # Test-branch builds get a dated test name; a dispatch on main
+          # keeps the formal LightsOut-v<version>-arm64.dmg name for releases.
+          if [ "${{ github.ref_name }}" != "main" ]; then
+            for f in dist/*.dmg; do
+              mv "$f" "dist/LightsOut-test-$(date +%Y%m%d)-arm64.dmg"
+            done
+          fi
           ls -lh dist/
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
