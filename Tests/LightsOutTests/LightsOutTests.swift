@@ -1095,6 +1095,49 @@ struct DoubanMarkTests {
         #expect(!body.contains("tags"))
     }
 
+    @Test func `mark request carries existing rating comment tags back`() throws {
+        let req = try DoubanService.markRequest(
+            subjectID: "35000001",
+            isTV: false,
+            action: .mark(.watched),
+            cookie: "ck=a=b=c",
+            preserve: DoubanService.MarkPreservation(
+                userRating: 8, comment: "好 片", tags: ["科幻", "经典"]
+            )
+        )
+        let body = String(decoding: req.httpBody ?? Data(), as: UTF8.self)
+        // ck containing '=' must be percent-encoded, not break fields.
+        #expect(body.hasPrefix("ck=a%3Db%3Dc"))
+        #expect(body.contains("rating=4"))
+        #expect(body.contains("comment=%E5%A5%BD%20%E7%89%87"))
+        #expect(body.contains("tags="))
+        // Unmark sends ck only even when preservation values exist.
+        let unmark = try DoubanService.markRequest(
+            subjectID: "35000001",
+            isTV: false,
+            action: .unmark,
+            cookie: "ck=abc",
+            preserve: DoubanService.MarkPreservation(
+                userRating: 8, comment: "x", tags: ["y"]
+            )
+        )
+        #expect(String(decoding: unmark.httpBody ?? Data(), as: UTF8.self) == "ck=abc")
+    }
+
+    @Test func `hot list numeric title without id is not a subject id`() {
+        let json = #"{"subject_collection_items":[{"title":"1917","year":2019}]}"#
+        let items = DoubanService.parseHotCollectionJSON(data: Data(json.utf8), isTV: false)
+        #expect(items.count == 1)
+        #expect(DoubanService.extractSubjectID(from: items[0].id) == nil)
+    }
+
+    @Test func `parses interest tags in all shapes`() {
+        #expect(DoubanService.parseTags([" 科幻 ", "经典"]) == ["科幻", "经典"])
+        #expect(DoubanService.parseTags([["name": "科幻"], ["name": ""]]) == ["科幻"])
+        #expect(DoubanService.parseTags("科幻 经典") == ["科幻", "经典"])
+        #expect(DoubanService.parseTags(nil).isEmpty)
+    }
+
     @Test func `mark request maps statuses and tv unmark`() throws {
         let cookie = "ck=abc"
         let cases: [(DoubanMarkAction, String)] = [

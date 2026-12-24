@@ -414,7 +414,14 @@ final class AppStore {
                 subjectID: subjectID,
                 isTV: isTV,
                 action: action,
-                cookie: cookie
+                cookie: cookie,
+                preserve: existing.map {
+                    DoubanService.MarkPreservation(
+                        userRating: $0.userRating,
+                        comment: $0.comment,
+                        tags: $0.tags
+                    )
+                }
             )
         } catch is CancellationError {
             showToast("标记已取消，本地没有改动", isError: true, verbatim: true)
@@ -473,7 +480,8 @@ final class AppStore {
             subjectID: subjectID,
             target: target,
             action: action,
-            cookie: cookie
+            cookie: cookie,
+            previous: existing
         )
     }
 
@@ -488,10 +496,15 @@ final class AppStore {
         subjectID: String,
         target: DoubanStatus?,
         action: DoubanMarkAction,
-        cookie: String
+        cookie: String,
+        previous: DoubanEntry?
     ) async {
         // Give Douban a beat to make the write visible in the list API.
-        try? await Task.sleep(for: .milliseconds(700))
+        do {
+            try await Task.sleep(for: .milliseconds(700))
+        } catch {
+            return // cancelled: stay silent, local mirror already updated
+        }
         do {
             let outcome = try await service.fetchAllInterests(
                 userID: settings.doubanUserID.isEmpty ? nil : settings.doubanUserID,
@@ -516,6 +529,30 @@ final class AppStore {
             if settings.doubanUserID.isEmpty {
                 settings.doubanUserID = outcome.profile.userID
             }
+            // A status change must not silently eat the existing
+            // rating / comment / tags: compare against what we carried
+            // over and warn loudly if the server dropped any of it.
+            if target != nil, let previous {
+                let now = outcome.entries.first {
+                    DoubanService.extractSubjectID(from: $0.item.id) == subjectID
+                }
+                var lost: [String] = []
+                if let rating = previous.userRating, rating > 0,
+                   (now?.userRating ?? 0) <= 0 { lost.append("评分") }
+                if let comment = previous.comment, !comment.isEmpty,
+                   (now?.comment ?? "").isEmpty { lost.append("短评") }
+                if !previous.tags.isEmpty, (now?.tags ?? []).isEmpty { lost.append("标签") }
+                if !lost.isEmpty {
+                    AppLog.record(
+                        .metadata, .warning,
+                        "豆瓣标记后字段丢失 action=\(action.apiValue) subject=\(subjectID)"
+                    )
+                    showToast(
+                        "注意：豆瓣那边的\(lost.joined(separator: "、"))好像被清掉了，请去豆瓣确认一下",
+                        isError: true, verbatim: true
+                    )
+                }
+            }
             if !matches {
                 AppLog.record(
                     .metadata, .warning,
@@ -526,6 +563,8 @@ final class AppStore {
                     isError: true, verbatim: true
                 )
             }
+        } catch is CancellationError {
+            return // cancelled verification is not a network failure
         } catch {
             AppLog.record(
                 .metadata, .warning,

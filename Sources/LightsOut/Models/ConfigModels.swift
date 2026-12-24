@@ -588,13 +588,17 @@ struct DoubanEntry: Identifiable, Hashable, Codable, Sendable {
     var item: MediaItem
     var userRating: Double?
     var comment: String?
+    /// User's own Douban tags on this mark, kept so a status change can
+    /// carry them back instead of risking the server clearing them.
+    var tags: [String] = []
     var markedDateText: String?
 
-    init(status: DoubanStatus, item: MediaItem, userRating: Double? = nil, comment: String? = nil, markedDateText: String? = nil) {
+    init(status: DoubanStatus, item: MediaItem, userRating: Double? = nil, comment: String? = nil, tags: [String] = [], markedDateText: String? = nil) {
         self.status = status
         self.item = item
         self.userRating = userRating
         self.comment = comment
+        self.tags = tags
         self.markedDateText = markedDateText
     }
 
@@ -604,6 +608,7 @@ struct DoubanEntry: Identifiable, Hashable, Codable, Sendable {
         item = try c.decode(MediaItem.self, forKey: .item)
         userRating = try? c.decodeIfPresent(Double.self, forKey: .userRating)
         comment = try? c.decodeIfPresent(String.self, forKey: .comment)
+        tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []
         markedDateText = try? c.decodeIfPresent(String.self, forKey: .markedDateText)
     }
 }

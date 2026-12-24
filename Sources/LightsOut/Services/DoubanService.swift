@@ -305,7 +305,13 @@ nonisolated struct DoubanService {
             if attempt > 0 {
                 try await Task.sleep(for: .milliseconds(attempt == 1 ? 500 : 1500))
             }
-            let (data, response) = try await session.data(for: req)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: req)
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                throw CancellationError()
+            }
             if let http = response as? HTTPURLResponse {
                 if http.statusCode == 401 { throw DoubanError.authExpired }
                 if http.statusCode == 403 || http.statusCode == 418 { throw DoubanError.verificationRequired }
@@ -440,6 +446,7 @@ nonisolated struct DoubanService {
                 item: mediaItem,
                 userRating: userRating,
                 comment: comment?.isEmpty == false ? comment : nil,
+                tags: Self.parseTags(entry["tags"]),
                 markedDateText: markedDate
             ))
         }
@@ -533,9 +540,13 @@ nonisolated struct DoubanService {
 
         return list.compactMap { dict in
             guard let title = dict["title"] as? String, !title.isEmpty else { return nil }
+            // Missing subject id: use a non-numeric stable id, never the
+            // bare title — a numeric title ("1917") would otherwise be
+            // mistaken for a real subject id and could mark the wrong
+            // entry on write-back.
             let rawID = (dict["id"] as? String)
                 ?? (dict["id"] as? Int).map(String.init)
-                ?? title
+                ?? StableID.stableID(prefix: "sub", value: title)
             let year: Int?
             if let yInt = dict["year"] as? Int, yInt > 1900 {
                 year = yInt
@@ -646,18 +657,44 @@ nonisolated struct DoubanService {
         return pairs
     }
 
-    /// Builds the single mark/unmark POST. The body carries ONLY `ck`:
-    /// rating / comment / tags / privacy are omitted entirely (never sent
-    /// as empty values) so a status change should leave any existing
-    /// rating, short comment and tags on Douban untouched. That
-    /// preservation assumption is unverified until manual testing.
+    /// Interest tags arrive either as ["tag", ...] or [{"name": "tag"}].
+    static func parseTags(_ raw: Any?) -> [String] {
+        if let list = raw as? [String] {
+            return list.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        if let list = raw as? [[String: Any]] {
+            return list.compactMap { ($0["name"] as? String)?.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+        if let text = raw as? String {
+            return text.split(separator: " ").map(String.init).filter { !$0.isEmpty }
+        }
+        return []
+    }
+
+    /// Existing rating / comment / tags carried back on a status change
+    /// so the server cannot silently clear them by treating omitted
+    /// fields as empty. Rating is the local 0-10 scale (sync value x2).
+    struct MarkPreservation: Sendable {
+        var userRating: Double?
+        var comment: String?
+        var tags: [String] = []
+    }
+
+    /// Builds the single mark/unmark POST. The body always carries `ck`;
+    /// on a status change it also carries the existing rating / comment /
+    /// tags back explicitly (never as empty values), so the server
+    /// cannot clear them by treating omitted fields as empty. Fields
+    /// with no existing value stay omitted. Endpoint behaviour remains
+    /// unverified until manual testing.
     /// Throws `incompleteLogin` when the cookie has no `ck` — the write
     /// is never sent blind.
     static func markRequest(
         subjectID: String,
         isTV: Bool,
         action: DoubanMarkAction,
-        cookie: String
+        cookie: String,
+        preserve: MarkPreservation? = nil
     ) throws -> URLRequest {
         guard !subjectID.isEmpty,
               subjectID.allSatisfy({ $0.isASCII && $0.isNumber }) else {
@@ -676,7 +713,26 @@ nonisolated struct DoubanService {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        req.httpBody = Data("ck=\(formEncoded(ck))".utf8)
+        var fields = ["ck=\(formEncoded(ck))"]
+        // Status changes carry the existing rating/comment/tags back
+        // explicitly; unmark intentionally sends ck only (the mark,
+        // with its rating and comment, is being removed anyway).
+        if action != .unmark, let preserve {
+            if let rating = preserve.userRating, rating > 0 {
+                let stars = rating / 2
+                let text = stars == stars.rounded()
+                    ? String(Int(stars))
+                    : String(format: "%.1f", stars)
+                fields.append("rating=\(formEncoded(text))")
+            }
+            if let comment = preserve.comment, !comment.isEmpty {
+                fields.append("comment=\(formEncoded(comment))")
+            }
+            if !preserve.tags.isEmpty {
+                fields.append("tags=\(formEncoded(preserve.tags.joined(separator: " ")))")
+            }
+        }
+        req.httpBody = Data(fields.joined(separator: "&").utf8)
         return req
     }
 
@@ -696,7 +752,8 @@ nonisolated struct DoubanService {
         subjectID: String,
         isTV: Bool,
         action: DoubanMarkAction,
-        cookie: String
+        cookie: String,
+        preserve: MarkPreservation? = nil
     ) async throws {
         let request: URLRequest
         do {
@@ -704,7 +761,8 @@ nonisolated struct DoubanService {
                 subjectID: subjectID,
                 isTV: isTV,
                 action: action,
-                cookie: cookie
+                cookie: cookie,
+                preserve: preserve
             )
         } catch {
             AppLog.record(

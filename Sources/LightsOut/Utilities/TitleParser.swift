@@ -19,14 +19,20 @@ enum TitleParser {
         // Extract quality/encoding tags before cleaning (use token boundaries
         // on short English codes so words like Adventure / Highlander / 杜比全景声
         // don't false-match as DV / 高码 / 全集).
+        // NOTE: explicit separator classes instead of \b — Swift Regex
+        // word boundaries do not fire reliably next to CJK text / dots
+        // in these filenames (".HDR10." / ".1080p." were missed).
+        func hasToken(_ pattern: Regex<Substring>) -> Bool {
+            working.firstMatch(of: pattern) != nil
+        }
         var tags: [String] = []
-        if working.firstMatch(of: #/(?:\b(?:2160p|4k|uhd|3840x2160)\b|4K)/#.ignoresCase()) != nil { tags.append("4K") }
-        if working.firstMatch(of: #/(?:\b(?:remux|blu-?ray|bdrip)\b|原盘|原画)/#.ignoresCase()) != nil { tags.append("原画") }
-        if working.firstMatch(of: #/(?:\b(?:dolby|dovi|dv|atmos)\b|杜比)/#.ignoresCase()) != nil { tags.append("杜比") }
-        if working.firstMatch(of: #/\b(?:hdr10\+?|hdr|hlg)\b/#.ignoresCase()) != nil { tags.append("HDR") }
-        if working.firstMatch(of: #/(?:\b(?:hq|60fps|120fps)\b|高码|高帧)/#.ignoresCase()) != nil { tags.append("高码") }
-        if working.firstMatch(of: #/\b(?:1080[pi]|fhd)\b/#.ignoresCase()) != nil { tags.append("1080P") }
-        if working.firstMatch(of: #/(?:全集|完结|全\s*\d+\s*[集话期]|\bcomplete\b)/#.ignoresCase()) != nil { tags.append("全集") }
+        if hasToken(#/(?:(?:^|[^A-Za-z0-9])(?:2160p|4k|uhd|3840x2160)(?:$|[^A-Za-z0-9])|4K)/#.ignoresCase()) { tags.append("4K") }
+        if hasToken(#/(?:(?:^|[^A-Za-z0-9])(?:remux|blu-?ray|bdrip)(?:$|[^A-Za-z0-9])|原盘|原画)/#.ignoresCase()) { tags.append("原画") }
+        if hasToken(#/(?:(?:^|[^A-Za-z0-9])(?:dolby|dovi|dv|atmos)(?:$|[^A-Za-z0-9])|杜比)/#.ignoresCase()) { tags.append("杜比") }
+        if hasToken(#/(?:^|[^A-Za-z0-9])(?:hdr10\+?|hdr|hlg)(?:$|[^A-Za-z0-9])/#.ignoresCase()) { tags.append("HDR") }
+        if hasToken(#/(?:(?:^|[^A-Za-z0-9])(?:hq|60fps|120fps)(?:$|[^A-Za-z0-9])|高码|高帧)/#.ignoresCase()) { tags.append("高码") }
+        if hasToken(#/(?:^|[^A-Za-z0-9])(?:1080[pi]|fhd)(?:$|[^A-Za-z0-9])/#.ignoresCase()) { tags.append("1080P") }
+        if hasToken(#/(?:全集|完结|全\s*\d+\s*[集话期]|(?:^|[^A-Za-z0-9])complete(?:$|[^A-Za-z0-9]))/#.ignoresCase()) { tags.append("全集") }
 
         // Extract year (1900-2035)
         var year: Int?
