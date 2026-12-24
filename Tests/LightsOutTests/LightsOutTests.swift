@@ -222,6 +222,19 @@ struct APIParserTests {
         #expect(zhOnly?.result.id == "2")
     }
 
+    @Test func `wrong episode subtitle is never auto picked`() {
+        let wrongOnly = [
+            SubtitleSearchResult(id: "4", title: "切尔诺贝利.S01E02.中英双语", language: "双语", format: "ass", downloadURL: nil, fileID: 4, sourceName: "射手网", hearingImpaired: false)
+        ]
+        #expect(SubtitleService.pickBestSubtitle(from: wrongOnly, episodeNumber: 1, preferBilingual: true) == nil)
+        #expect(SubtitleService.rankedSubtitles(from: wrongOnly, episodeNumber: 1, preferBilingual: true).isEmpty)
+        // Unnumbered pack titles stay eligible.
+        let pack = [
+            SubtitleSearchResult(id: "5", title: "切尔诺贝利.全集.中英双语", language: "双语", format: "ass", downloadURL: nil, fileID: 5, sourceName: "射手网", hearingImpaired: false)
+        ]
+        #expect(SubtitleService.pickBestSubtitle(from: pack, episodeNumber: 1, preferBilingual: true)?.result.id == "5")
+    }
+
     @Test func `picks matching danmaku drama and episode`() throws {
         let animes = [
             DanmakuSearchAnime(id: 1, title: "核灾后的切尔诺贝利 (2019)【综艺】from 360", typeDescription: nil, imageURL: nil, episodes: [

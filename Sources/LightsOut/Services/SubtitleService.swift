@@ -95,7 +95,12 @@ nonisolated struct SubtitleService {
         preferBilingual: Bool
     ) -> [(result: SubtitleSearchResult, label: String)] {
         guard !results.isEmpty else { return [] }
-        return results
+        // Auto-match only: a subtitle whose title parses to a different
+        // episode is dropped outright, not merely down-ranked — when it
+        // is the only result, loading the wrong episode's subtitles is
+        // worse than loading none. Unnumbered (pack) titles stay.
+        let eligible = results.filter { !isWrongEpisode(title: $0.title, episodeNumber: episodeNumber) }
+        return eligible
             .map { r in
                 (
                     result: r,
@@ -113,6 +118,15 @@ nonisolated struct SubtitleService {
         preferBilingual: Bool
     ) -> (result: SubtitleSearchResult, label: String)? {
         rankedSubtitles(from: results, episodeNumber: episodeNumber, preferBilingual: preferBilingual).first
+    }
+
+    /// True when a title parses to an episode number that is not the
+    /// target episode. Unnumbered titles are never "wrong".
+    static func isWrongEpisode(title: String, episodeNumber: Int?) -> Bool {
+        guard let target = episodeNumber, target > 0,
+              let matched = DanmakuService.episodeNumber(in: title)
+        else { return false }
+        return matched != target
     }
 
     private static func subtitleLabel(for r: SubtitleSearchResult) -> String {
@@ -303,7 +317,9 @@ nonisolated struct SubtitleService {
             if let fileList = firstSub["filelist"] as? [[String: Any]] {
                 let subtitleEntries = fileList.filter { entry in
                     let f = ((entry["f"] as? String) ?? "").lowercased()
-                    return supportedExts.contains((f as NSString).pathExtension) && (entry["url"] as? String)?.isEmpty == false
+                    return supportedExts.contains((f as NSString).pathExtension)
+                        && (entry["url"] as? String)?.isEmpty == false
+                        && !Self.isWrongEpisode(title: f, episodeNumber: episodeNumber)
                 }
                 let picked = subtitleEntries.max { lhs, rhs in
                     let lf = (lhs["f"] as? String) ?? ""
@@ -415,7 +431,10 @@ nonisolated struct SubtitleService {
                 }
             }
         }
-        let sorted = candidates.sorted { lhs, rhs in
+        let eligible = candidates.filter {
+            !Self.isWrongEpisode(title: $0.lastPathComponent, episodeNumber: episodeNumber)
+        }
+        let sorted = eligible.sorted { lhs, rhs in
             Self.scoreSubtitle(title: lhs.lastPathComponent, language: "", format: lhs.pathExtension.lowercased(), hearingImpaired: false, episodeNumber: episodeNumber, preferBilingual: preferBilingual)
                 > Self.scoreSubtitle(title: rhs.lastPathComponent, language: "", format: rhs.pathExtension.lowercased(), hearingImpaired: false, episodeNumber: episodeNumber, preferBilingual: preferBilingual)
         }

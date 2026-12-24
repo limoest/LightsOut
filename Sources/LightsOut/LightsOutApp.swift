@@ -202,6 +202,11 @@ enum LocalVideoOpener {
             || store.isDoubanLoginPresented
             || store.isOnboardingPresented
             || store.isUpdateNotesPresented
+            // Catch-all for sheets/alerts the store flags don't know
+            // about (settings editor sheets, confirmation dialogs):
+            // playback must never start behind any attached sheet.
+            || NSApp.modalWindow != nil
+            || NSApp.windows.contains { $0.attachedSheet != nil }
     }
 
     /// Called by ContentView when the last modal sheet dismisses. Waits a
@@ -216,6 +221,15 @@ enum LocalVideoOpener {
         queuedFlushTask?.cancel()
         queuedFlushTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(450))
+            // Poll while a sheet remains: settings editor sheets and
+            // dialogs have no store flag, so no dismissal callback will
+            // re-trigger this flush. Bounded (~10 min) so a forgotten
+            // sheet cannot spin forever; the queue stays for next time.
+            for _ in 0..<1000 {
+                guard !Task.isCancelled, !queuedURLs.isEmpty else { return }
+                if !hasModalSheet(store) { break }
+                try? await Task.sleep(for: .milliseconds(600))
+            }
             guard !Task.isCancelled, !queuedURLs.isEmpty, !hasModalSheet(store) else { return }
             let urls = queuedURLs
             queuedURLs = []
@@ -251,6 +265,7 @@ enum LocalVideoOpener {
         if hasModalSheet(store) {
             queuedURLs = supported
             store.showToast("已收到视频，关闭当前窗口后自动播放")
+            scheduleQueuedPlayback(store: store)
             return true
         }
         let urls = supported.sorted {

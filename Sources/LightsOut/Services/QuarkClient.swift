@@ -652,7 +652,7 @@ actor QuarkClient {
                     body: ["fids": [fileID]],
                     cookie: cookie
                 )
-                try ensureSuccess(rawJSON)
+                try Self.ensureSuccess(rawJSON)
                 if let dataArr = rawJSON["data"] as? [[String: Any]],
                    let first = dataArr.first,
                    let downloadURL = first["download_url"] as? String,
@@ -683,7 +683,7 @@ actor QuarkClient {
                     body: ["fid": fileID, "resolutions": "normal,low,high,super,2k,4k", "supports": "fmp4,m3u8"],
                     cookie: cookie
                 )
-                try ensureSuccess(playJSON)
+                try Self.ensureSuccess(playJSON)
                 if let data = playJSON["data"] as? [String: Any],
                    let list = data["video_list"] as? [[String: Any]],
                    !list.isEmpty {

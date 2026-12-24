@@ -1022,7 +1022,11 @@ final class AppStore {
             updated.year = match.year ?? updated.year
             updated.overview = match.overview ?? updated.overview
             updated.tmdbID = match.tmdbID ?? updated.tmdbID
-            if !match.genres.isEmpty { updated.genres = match.genres }
+            // Merge, never replace: scraped (often English) genres must
+            // not erase the Chinese genre tags the type filter keys on.
+            for genre in match.genres where !updated.genres.contains(genre) {
+                updated.genres.append(genre)
+            }
             updated.isDemo = false
             watchHistory[idx].item = updated
         }
@@ -1034,7 +1038,11 @@ final class AppStore {
             updated.year = match.year ?? updated.year
             updated.overview = match.overview ?? updated.overview
             updated.tmdbID = match.tmdbID ?? updated.tmdbID
-            if !match.genres.isEmpty { updated.genres = match.genres }
+            // Merge, never replace: scraped (often English) genres must
+            // not erase the Chinese genre tags the type filter keys on.
+            for genre in match.genres where !updated.genres.contains(genre) {
+                updated.genres.append(genre)
+            }
             updated.isDemo = false
             favorites[idx] = updated
         }

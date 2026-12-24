@@ -87,6 +87,7 @@ struct PlayerOverlayView: View {
     @State private var lastStatsSampleAt: Date = .distantPast
     @State private var preferencesRestored: Bool = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var hasEnded: Bool = false
     @State private var isSeeking: Bool = false
     @State private var seekDraft: Double = 0
     @State private var lastSaveTick: Double = 0
@@ -994,6 +995,7 @@ struct PlayerOverlayView: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                     Button("移除当前字幕") {
+                        manualSubtitleGeneration += 1
                         activeSubtitle = nil
                         subtitleStatusText = nil
                     }
@@ -1169,6 +1171,7 @@ struct PlayerOverlayView: View {
     // MARK: - Playback Actions
 
     private func loadCurrentResolution(startAt: Double) {
+        hasEnded = false
         loadGeneration += 1
         let generation = loadGeneration
         isCommittingSeek = false
@@ -1380,11 +1383,12 @@ struct PlayerOverlayView: View {
         } else {
             wantsToPlay = true
             isPlaying = true
-            if duration > 0, duration.isFinite, currentTime >= duration - 0.5 {
+            if hasEnded || (duration > 0 && duration.isFinite && currentTime >= duration - 0.5) {
                 // Replay after the item ended: seek back to the start
                 // first (seek's completion resumes playback because
                 // wantsToPlay/isPlaying are already true). Playing
                 // directly at the end would just end again.
+                hasEnded = false
                 seek(to: 0)
             } else {
                 player.playImmediately(atRate: playbackRate)
@@ -1467,6 +1471,7 @@ struct PlayerOverlayView: View {
     }
 
     private func seek(to seconds: Double) {
+        if duration <= 0 || seconds < duration - 0.5 { hasEnded = false }
         let clamped = duration > 0 ? min(max(seconds, 0), duration) : max(seconds, 0)
         let shouldResume = wantsToPlay && isPlaying
         let gen = loadGeneration
@@ -1497,6 +1502,7 @@ struct PlayerOverlayView: View {
             guard !isSwitchingEpisode else { return }
             Task { await switchToEpisode(episodeList[idx + 1]) }
         } else {
+            hasEnded = true
             saveProgress(syncStore: true)
             wantsToPlay = false
             isPlaying = false
@@ -2127,11 +2133,18 @@ struct PlayerOverlayView: View {
             danmakuStatusText = "尚未添加在线弹幕接口，可直接把本地 .xml / .json 弹幕拖进播放画面，或去「我的 → 弹幕」添加。"
             return
         }
+        manualDanmakuGeneration += 1
+        let generation = manualDanmakuGeneration
+        let autoGeneration = autoMatchGeneration
+        let itemID = session.item.id
+        let episodeID = session.episode?.id
         isSearchingDanmaku = true
         danmakuStatusText = nil
         danmakuSearchResults = []
         activeDanmakuSource = nil
-        defer { isSearchingDanmaku = false }
+        defer {
+            if generation == manualDanmakuGeneration { isSearchingDanmaku = false }
+        }
 
         var statuses: [String] = []
         var foundAny = false
@@ -2144,6 +2157,9 @@ struct PlayerOverlayView: View {
                     appID: cred.appID,
                     appSecret: cred.appSecret
                 )
+                guard generation == manualDanmakuGeneration,
+                      manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID)
+                else { return }
                 if !results.isEmpty {
                     danmakuSearchResults = results
                     activeDanmakuSource = cred
@@ -2157,6 +2173,9 @@ struct PlayerOverlayView: View {
                     statuses.append("\(label)：未找到匹配结果")
                 }
             } catch {
+                guard generation == manualDanmakuGeneration,
+                      manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID)
+                else { return }
                 statuses.append("\(label)：\(error.localizedDescription)")
             }
         }
@@ -2398,6 +2417,10 @@ struct PlayerOverlayView: View {
 
     private func expandAnimeEpisodes(_ anime: DanmakuSearchAnime) async {
         guard let cred = activeDanmakuSource ?? store.activeDanmakuCredentials().first else { return }
+        let generation = manualDanmakuGeneration
+        let autoGeneration = autoMatchGeneration
+        let itemID = session.item.id
+        let episodeID = session.episode?.id
         do {
             let eps = try await danmakuService.fetchEpisodes(
                 animeID: anime.id,
@@ -2405,16 +2428,27 @@ struct PlayerOverlayView: View {
                 appID: cred.appID,
                 appSecret: cred.appSecret
             )
+            guard generation == manualDanmakuGeneration,
+                  manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID)
+            else { return }
             if let idx = danmakuSearchResults.firstIndex(where: { $0.id == anime.id }) {
                 danmakuSearchResults[idx].episodes = eps
             }
         } catch {
+            guard generation == manualDanmakuGeneration,
+                  manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID)
+            else { return }
             danmakuStatusText = "获取分集失败：\(error.localizedDescription)"
         }
     }
 
     private func loadDanmaku(episodeID: Int, title: String) async {
         guard let cred = activeDanmakuSource ?? store.activeDanmakuCredentials().first else { return }
+        manualDanmakuGeneration += 1
+        let generation = manualDanmakuGeneration
+        let autoGeneration = autoMatchGeneration
+        let itemID = session.item.id
+        let currentEpisodeID = session.episode?.id
         do {
             let loaded = try await danmakuService.fetchComments(
                 episodeID: episodeID,
@@ -2422,16 +2456,23 @@ struct PlayerOverlayView: View {
                 appID: cred.appID,
                 appSecret: cred.appSecret
             )
+            guard generation == manualDanmakuGeneration,
+                  manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: currentEpisodeID)
+            else { return }
             danmakuComments = loaded
             danmakuEnabled = true
             danmakuStatusText = "已加载「\(title)」共 \(loaded.count) 条弹幕"
             store.showToast("已加载 \(loaded.count) 条弹幕")
         } catch {
+            guard generation == manualDanmakuGeneration,
+                  manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: currentEpisodeID)
+            else { return }
             danmakuStatusText = "加载弹幕失败：\(error.localizedDescription)"
         }
     }
 
     private func importLocalDanmaku() {
+        manualDanmakuGeneration += 1
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.xml, .json]
         panel.allowsMultipleSelection = false
@@ -2462,15 +2503,25 @@ struct PlayerOverlayView: View {
             subtitleStatusText = "尚未添加在线字幕接口，可直接把本地字幕拖进播放画面，或去「我的 → 字幕」添加。"
             return
         }
+        manualSubtitleGeneration += 1
+        let generation = manualSubtitleGeneration
+        let autoGeneration = autoMatchGeneration
+        let itemID = session.item.id
+        let episodeID = session.episode?.id
         isSearchingSubtitles = true
         subtitleStatusText = nil
-        defer { isSearchingSubtitles = false }
+        defer {
+            if generation == manualSubtitleGeneration { isSearchingSubtitles = false }
+        }
         let outcome = await subtitleService.search(
             query: kw,
             config: subCred.config,
             openSubtitlesAPIKey: subCred.openSubtitlesKey,
             assrtAPIKey: subCred.assrtKey
         )
+        guard generation == manualSubtitleGeneration,
+              manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID)
+        else { return }
         subtitleResults = outcome.results
         if !outcome.errors.isEmpty {
             subtitleStatusText = outcome.errors.joined(separator: "；")
@@ -2481,6 +2532,11 @@ struct PlayerOverlayView: View {
 
     private func loadRemoteSubtitle(_ result: SubtitleSearchResult) async {
         let subCred = store.activeSubtitleCredentials()
+        manualSubtitleGeneration += 1
+        let generation = manualSubtitleGeneration
+        let autoGeneration = autoMatchGeneration
+        let itemID = session.item.id
+        let episodeID = session.episode?.id
         do {
             let track = try await subtitleService.downloadTrack(
                 result: result,
@@ -2490,15 +2546,22 @@ struct PlayerOverlayView: View {
                 episodeNumber: currentEpisodeNumberForMatch,
                 preferBilingual: store.settings.subtitle.preferBilingual
             )
+            guard generation == manualSubtitleGeneration,
+                  manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID)
+            else { return }
             activeSubtitle = track
             subtitleEnabled = true
             subtitleStatusText = "已加载字幕：\(track.title)（\(track.cues.count) 行）"
         } catch {
+            guard generation == manualSubtitleGeneration,
+                  manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID)
+            else { return }
             subtitleStatusText = "加载字幕失败：\(error.localizedDescription)"
         }
     }
 
     private func importLocalSubtitle() {
+        manualSubtitleGeneration += 1
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [
             UTType(filenameExtension: "srt"),
