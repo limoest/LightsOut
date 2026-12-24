@@ -299,7 +299,8 @@ nonisolated struct ICloudSyncService: Sendable {
                 let combined = Self.combineSecrets(
                     localSecrets: localSecrets,
                     remoteSecrets: remote.secrets ?? [:],
-                    remap: mergeResult.remoteToLocalSecretKey
+                    remap: mergeResult.remoteToLocalSecretKey,
+                    revoked: Set(mergedState.revokedSecretKeys.keys)
                 )
                 cloudSecrets = combined.isEmpty ? nil : combined
                 secretsToImport = combined.isEmpty ? nil : combined
@@ -308,8 +309,11 @@ nonisolated struct ICloudSyncService: Sendable {
                 // has `includeSecrets == false` (the default on a fresh install).
                 // Also preserve secret reachability if matching endpoint URLs were merged under local UUIDs.
                 if let remoteSecrets = remote.secrets {
-                    var preserved = remoteSecrets
-                    for (remoteKey, localKey) in mergeResult.remoteToLocalSecretKey {
+                    var preserved = remoteSecrets.filter {
+                        mergedState.revokedSecretKeys[$0.key] == nil
+                    }
+                    for (remoteKey, localKey) in mergeResult.remoteToLocalSecretKey
+                    where mergedState.revokedSecretKeys[localKey] == nil {
                         if let val = preserved[remoteKey], !val.isEmpty, (preserved[localKey] ?? "").isEmpty {
                             preserved[localKey] = val
                         }
@@ -370,11 +374,16 @@ nonisolated struct ICloudSyncService: Sendable {
             let combined = Self.combineSecrets(
                 localSecrets: localSecrets,
                 remoteSecrets: existingRemote?.secrets ?? [:],
-                remap: [:]
+                remap: [:],
+                revoked: Set(localState.revokedSecretKeys.keys)
             )
             cloudSecrets = combined.isEmpty ? nil : combined
         } else {
-            cloudSecrets = existingRemote?.secrets
+            // Even with secret sync off, revoked (logged-out) secrets
+            // must be scrubbed from the cloud copy.
+            cloudSecrets = existingRemote?.secrets?.filter {
+                localState.revokedSecretKeys[$0.key] == nil
+            }
         }
 
         var stateToWrite = localState
@@ -414,19 +423,30 @@ nonisolated struct ICloudSyncService: Sendable {
     static func combineSecrets(
         localSecrets: [String: String],
         remoteSecrets: [String: String],
-        remap: [String: String]
+        remap: [String: String],
+        revoked: Set<String> = []
     ) -> [String: String] {
         var combined: [String: String] = [:]
-        for (k, v) in remoteSecrets where !v.isEmpty {
+        for (k, v) in remoteSecrets where !v.isEmpty && !revoked.contains(k) {
             combined[k] = v
-            if let mappedKey = remap[k], (localSecrets[mappedKey] ?? "").isEmpty {
+            if let mappedKey = remap[k], !revoked.contains(mappedKey),
+               (localSecrets[mappedKey] ?? "").isEmpty {
                 combined[mappedKey] = v
             }
         }
-        for (k, v) in localSecrets where !v.isEmpty {
+        for (k, v) in localSecrets where !v.isEmpty && !revoked.contains(k) {
             combined[k] = v
         }
         return combined
+    }
+
+    /// Union of logout tombstones, newest revocation per key wins.
+    static func mergeRevoked(
+        _ a: [String: Double], _ b: [String: Double]
+    ) -> [String: Double] {
+        var merged = a
+        for (k, t) in b { merged[k] = max(merged[k] ?? 0, t) }
+        return merged
     }
 
     private static func normalizedURLKey(_ raw: String) -> String {
@@ -627,7 +647,9 @@ nonisolated struct ICloudSyncService: Sendable {
             mergedSettings.doubanUserID = remote.settings.doubanUserID
         }
 
-        let mergedDoubanProfile: DoubanAccountProfile?
+        let mergedRevoked = mergeRevoked(local.revokedSecretKeys, remote.revokedSecretKeys)
+
+        var mergedDoubanProfile: DoubanAccountProfile?
         switch (local.doubanProfile, remote.doubanProfile) {
         case let (l?, r?):
             mergedDoubanProfile = (l.lastSyncedAt ?? .distantPast) >= (r.lastSyncedAt ?? .distantPast) ? l : r
@@ -636,13 +658,21 @@ nonisolated struct ICloudSyncService: Sendable {
         case (nil, nil): mergedDoubanProfile = nil
         }
 
-        let mergedQuarkProfile: QuarkAccountProfile?
+        var mergedQuarkProfile: QuarkAccountProfile?
         switch (local.quarkProfile, remote.quarkProfile) {
         case let (l?, r?):
             mergedQuarkProfile = l.lastVerifiedAt >= r.lastVerifiedAt ? l : r
         case let (l?, nil): mergedQuarkProfile = l
         case let (nil, r?): mergedQuarkProfile = r
         case (nil, nil): mergedQuarkProfile = nil
+        }
+
+        // A logged-out account's profile must not resurrect either.
+        if mergedRevoked["douban_cookie"] != nil, local.doubanProfile == nil {
+            mergedDoubanProfile = nil
+        }
+        if mergedRevoked["quark_cookie"] != nil, local.quarkProfile == nil {
+            mergedQuarkProfile = nil
         }
 
         let state = PersistedState(
@@ -652,6 +682,7 @@ nonisolated struct ICloudSyncService: Sendable {
             doubanEntries: mergedDouban,
             doubanProfile: mergedDoubanProfile,
             quarkProfile: mergedQuarkProfile,
+            revokedSecretKeys: mergedRevoked,
             // Temp playback files are device-session artifacts; never resurrect
             // deleted IDs from another Mac's older snapshot.
             tempFileIDs: local.tempFileIDs

@@ -53,6 +53,11 @@ final class AppStore {
     var tempFileIDs: [String] {
         didSet { scheduleSave() }
     }
+    /// Logout tombstones (secret key -> revocation epoch), synced so a
+    /// logged-out cookie cannot resurrect from iCloud. See PersistedState.
+    var revokedSecretKeys: [String: Double] = [:] {
+        didSet { scheduleSave() }
+    }
 
     // Secrets cached in memory, persisted solely in local user-only secrets.json (0600)
     var hasQuarkCookie: Bool = false
@@ -114,6 +119,7 @@ final class AppStore {
         self.doubanProfile = loaded.doubanProfile
         self.quarkProfile = loaded.quarkProfile
         self.tempFileIDs = loaded.tempFileIDs
+        self.revokedSecretKeys = loaded.revokedSecretKeys
 
         reloadSecretsFromKeychain()
         seedEditableEndpointsIfNeeded()
@@ -270,6 +276,7 @@ final class AppStore {
 
     func saveDoubanCookie(_ cookie: String) {
         let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { revokedSecretKeys.removeValue(forKey: KeychainStore.Key.doubanCookie.rawValue) }
         KeychainStore.save(trimmed, for: .doubanCookie)
         hasDoubanCookie = !trimmed.isEmpty
         secretsRevision &+= 1
@@ -280,6 +287,7 @@ final class AppStore {
     }
 
     func clearDoubanSession() {
+        revokedSecretKeys[KeychainStore.Key.doubanCookie.rawValue] = Date().timeIntervalSince1970
         KeychainStore.delete(.doubanCookie)
         hasDoubanCookie = false
         doubanProfile = nil
@@ -596,6 +604,7 @@ final class AppStore {
 
     func saveQuarkCookie(_ cookie: String) {
         let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { revokedSecretKeys.removeValue(forKey: KeychainStore.Key.quarkCookie.rawValue) }
         KeychainStore.save(trimmed, for: .quarkCookie)
         hasQuarkCookie = !trimmed.isEmpty
         prefetchedEpisodes.removeAll()
@@ -612,7 +621,11 @@ final class AppStore {
         if provider == .quark {
             saveQuarkCookie(cookie)
         } else {
-            KeychainStore.saveRaw(cookie.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "drive_cookie_\(provider.rawValue)")
+            let trimmedDrive = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedDrive.isEmpty {
+                revokedSecretKeys.removeValue(forKey: "drive_cookie_\(provider.rawValue)")
+            }
+            KeychainStore.saveRaw(trimmedDrive, forKey: "drive_cookie_\(provider.rawValue)")
             secretsRevision &+= 1
         }
     }
@@ -621,6 +634,7 @@ final class AppStore {
         if provider == .quark {
             clearQuarkSession()
         } else {
+            revokedSecretKeys["drive_cookie_\(provider.rawValue)"] = Date().timeIntervalSince1970
             KeychainStore.saveRaw("", forKey: "drive_cookie_\(provider.rawValue)")
             secretsRevision &+= 1
             // Clear the WebKit login state for this drive's domain too
@@ -634,6 +648,7 @@ final class AppStore {
     }
 
     func clearQuarkSession() {
+        revokedSecretKeys[KeychainStore.Key.quarkCookie.rawValue] = Date().timeIntervalSince1970
         KeychainStore.delete(.quarkCookie)
         hasQuarkCookie = false
         quarkProfile = nil
@@ -1210,7 +1225,8 @@ final class AppStore {
             doubanEntries: doubanEntries,
             doubanProfile: doubanProfile,
             quarkProfile: quarkProfile,
-            tempFileIDs: tempFileIDs
+            tempFileIDs: tempFileIDs,
+            revokedSecretKeys: revokedSecretKeys
         )
     }
 
@@ -1365,14 +1381,18 @@ final class AppStore {
                     let combined = ICloudSyncService.combineSecrets(
                         localSecrets: localSecrets,
                         remoteSecrets: remote.secrets ?? [:],
-                        remap: mergeResult.remoteToLocalSecretKey
+                        remap: mergeResult.remoteToLocalSecretKey,
+                        revoked: Set(mergedState.revokedSecretKeys.keys)
                     )
                     cloudSecrets = combined.isEmpty ? nil : combined
                     secretsToImport = combined.isEmpty ? nil : combined
                 } else {
                     if let remoteSecrets = remote.secrets {
-                        var preserved = remoteSecrets
-                        for (remoteKey, localKey) in mergeResult.remoteToLocalSecretKey {
+                        var preserved = remoteSecrets.filter {
+                            mergedState.revokedSecretKeys[$0.key] == nil
+                        }
+                        for (remoteKey, localKey) in mergeResult.remoteToLocalSecretKey
+                        where mergedState.revokedSecretKeys[localKey] == nil {
                             if let val = preserved[remoteKey], !val.isEmpty, (preserved[localKey] ?? "").isEmpty {
                                 preserved[localKey] = val
                             }
@@ -1409,6 +1429,7 @@ final class AppStore {
                 doubanEntries = mergedState.doubanEntries
                 doubanProfile = mergedState.doubanProfile
                 tempFileIDs = mergedState.tempFileIDs
+                revokedSecretKeys = mergedState.revokedSecretKeys
                 if let mergedQuark = mergedState.quarkProfile {
                     quarkProfile = mergedQuark
                 }
@@ -1493,14 +1514,20 @@ final class AppStore {
                 favorites = outcome.remoteState.favorites
                 watchHistory = outcome.remoteState.watchHistory
                 doubanEntries = outcome.remoteState.doubanEntries
-                doubanProfile = outcome.remoteState.doubanProfile
+                revokedSecretKeys = ICloudSyncService.mergeRevoked(
+                    revokedSecretKeys, outcome.remoteState.revokedSecretKeys
+                )
+                doubanProfile = revokedSecretKeys[KeychainStore.Key.doubanCookie.rawValue] == nil
+                    ? outcome.remoteState.doubanProfile : nil
                 tempFileIDs = outcome.remoteState.tempFileIDs
-                if let remoteQuark = outcome.remoteState.quarkProfile {
+                if let remoteQuark = outcome.remoteState.quarkProfile,
+                   revokedSecretKeys[KeychainStore.Key.quarkCookie.rawValue] == nil {
                     quarkProfile = remoteQuark
                 }
                 if shouldRestoreSecrets, let remoteSecrets = outcome.remoteSecrets {
-                    restoredSecretCount = remoteSecrets.values.filter { !$0.isEmpty }.count
-                    KeychainStore.importAll(remoteSecrets)
+                    let allowed = remoteSecrets.filter { revokedSecretKeys[$0.key] == nil }
+                    restoredSecretCount = allowed.values.filter { !$0.isEmpty }.count
+                    KeychainStore.importAll(allowed)
                     reloadSecretsFromKeychain()
                     seedEditableEndpointsIfNeeded()
                 }
@@ -1531,7 +1558,8 @@ final class AppStore {
             doubanEntries: doubanEntries,
             doubanProfile: doubanProfile,
             quarkProfile: quarkProfile,
-            tempFileIDs: tempFileIDs
+            tempFileIDs: tempFileIDs,
+            revokedSecretKeys: revokedSecretKeys
         )
         let targetURL = fileURL
         // Same serial queue as scheduleSave: this runs after any save that

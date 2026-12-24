@@ -226,6 +226,7 @@ nonisolated struct DoubanService {
         let maxItems = 1000
         let pageSize = 50
         var emptyStreak = 0
+        var knownTotal = 0
 
         while start < maxItems {
             try Task.checkCancellation()
@@ -239,7 +240,8 @@ nonisolated struct DoubanService {
                     strictPayload: !allowHTMLFallback
                 )
                 usedRexxar = true
-                if page.entries.isEmpty {
+                knownTotal = max(knownTotal, page.total)
+                if page.rawCount == 0 {
                     emptyStreak += 1
                     if emptyStreak >= 2 || start >= page.total { break }
                     start += pageSize
@@ -247,7 +249,9 @@ nonisolated struct DoubanService {
                 }
                 emptyStreak = 0
                 collected.append(contentsOf: page.entries)
-                start += pageSize
+                // Step by what the server actually returned, not the
+                // requested page size, so short pages don't skip items.
+                start += max(page.rawCount, 1)
                 if start >= page.total || page.total == 0 {
                     break
                 }
@@ -271,13 +275,34 @@ nonisolated struct DoubanService {
             }
         }
 
+        if usedRexxar {
+            // Completeness: never hand back a truncated list that would
+            // overwrite local entries. Hitting the cap with more on the
+            // server, or collecting far fewer than the reported total,
+            // fails the whole sync and keeps local data.
+            if knownTotal > maxItems {
+                throw DoubanError.networkFailure("豆瓣条目超过 \(maxItems) 条，本次同步已中止以免截断本地数据")
+            }
+            if knownTotal > 0, start < knownTotal {
+                throw DoubanError.networkFailure("豆瓣同步不完整（\(start)/\(knownTotal)），已保留本地数据")
+            }
+            return collected
+        }
         // Only fall back to desktop HTML if Rexxar itself failed — never when
         // Rexxar succeeded and legitimately returned 0 items (e.g. empty "在看").
-        if !usedRexxar && allowHTMLFallback {
+        // HTML is one page only (~15 items): treat it as a partial read.
+        // Empty HTML (login page / redesign) is a failure, not "no
+        // entries"; a full page likely means more pages exist, so fail
+        // rather than truncate. Only a short page is plausibly complete.
+        if allowHTMLFallback {
             let htmlEntries = try await fetchDesktopHTML(userID: userID, cookie: cookie, status: status)
-            if !htmlEntries.isEmpty {
-                collected = htmlEntries
+            if htmlEntries.isEmpty {
+                throw DoubanError.networkFailure("豆瓣同步失败，已保留本地数据")
             }
+            if htmlEntries.count >= 15 {
+                throw DoubanError.networkFailure("豆瓣同步不完整，已保留本地数据")
+            }
+            return htmlEntries
         }
         return collected
     }
@@ -346,7 +371,7 @@ nonisolated struct DoubanService {
                text.contains("sec.douban.com") || text.contains("有异常请求从你的 IP 发出") {
                 throw DoubanError.verificationRequired
             }
-            if strictPayload && !Self.isValidRexxarInterestsPayload(data: data) {
+            if !Self.isValidRexxarInterestsPayload(data: data) {
                 // e.g. a 200 login / error page: must not read as "empty".
                 throw DoubanError.networkFailure("豆瓣返回的数据看不懂")
             }

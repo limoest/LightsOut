@@ -660,9 +660,15 @@ struct PersistedState: Codable, Sendable {
     var doubanProfile: DoubanAccountProfile?
     var quarkProfile: QuarkAccountProfile?
     var tempFileIDs: [String] = []
+    /// Logout tombstones: secret key -> revocation time (epoch seconds).
+    /// Merging is otherwise additive-only, so without these a logged-out
+    /// cookie would be resurrected from the iCloud envelope on the next
+    /// sync. Cleared when the user logs in again on any device that
+    /// syncs the newer state.
+    var revokedSecretKeys: [String: Double] = [:]
 
     enum CodingKeys: String, CodingKey {
-        case settings, favorites, watchHistory, doubanEntries, doubanWishList, doubanProfile, quarkProfile, tempFileIDs
+        case settings, favorites, watchHistory, doubanEntries, doubanWishList, doubanProfile, quarkProfile, tempFileIDs, revokedSecretKeys
     }
 
     init(
@@ -672,7 +678,8 @@ struct PersistedState: Codable, Sendable {
         doubanEntries: [DoubanEntry] = [],
         doubanProfile: DoubanAccountProfile? = nil,
         quarkProfile: QuarkAccountProfile? = nil,
-        tempFileIDs: [String] = []
+        tempFileIDs: [String] = [],
+        revokedSecretKeys: [String: Double] = [:]
     ) {
         self.settings = settings
         self.favorites = favorites
@@ -681,6 +688,7 @@ struct PersistedState: Codable, Sendable {
         self.doubanProfile = doubanProfile
         self.quarkProfile = quarkProfile
         self.tempFileIDs = tempFileIDs
+        self.revokedSecretKeys = revokedSecretKeys
     }
 
     init(from decoder: Decoder) throws {
@@ -699,6 +707,7 @@ struct PersistedState: Codable, Sendable {
         doubanProfile = try? c.decodeIfPresent(DoubanAccountProfile.self, forKey: .doubanProfile)
         quarkProfile = try? c.decodeIfPresent(QuarkAccountProfile.self, forKey: .quarkProfile)
         tempFileIDs = c.decodeLossyArray(String.self, forKey: .tempFileIDs)
+        revokedSecretKeys = c.decodeLossy([String: Double].self, forKey: .revokedSecretKeys, default: [:])
     }
 
     func encode(to encoder: Encoder) throws {
@@ -710,5 +719,6 @@ struct PersistedState: Codable, Sendable {
         try c.encodeIfPresent(doubanProfile, forKey: .doubanProfile)
         try c.encodeIfPresent(quarkProfile, forKey: .quarkProfile)
         try c.encode(tempFileIDs, forKey: .tempFileIDs)
+        try c.encode(revokedSecretKeys, forKey: .revokedSecretKeys)
     }
 }

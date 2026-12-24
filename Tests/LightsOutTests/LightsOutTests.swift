@@ -569,6 +569,26 @@ struct APIParserTests {
         #expect(pulled.remoteSecrets?["tmdb_api_key"] == "demo-key")
     }
 
+    @Test func `logout tombstone blocks secret and profile resurrection`() {
+        let combined = ICloudSyncService.combineSecrets(
+            localSecrets: [:],
+            remoteSecrets: ["douban_cookie": "old-cookie", "tmdb_api_key": "k"],
+            remap: [:],
+            revoked: ["douban_cookie"]
+        )
+        #expect(combined["douban_cookie"] == nil)
+        #expect(combined["tmdb_api_key"] == "k")
+
+        var local = PersistedState()
+        local.revokedSecretKeys = ["douban_cookie": 200]
+        var remote = PersistedState()
+        remote.revokedSecretKeys = ["douban_cookie": 100, "quark_cookie": 50]
+        let merged = ICloudSyncService.merge(local: local, remote: remote)
+        #expect(merged.revokedSecretKeys["douban_cookie"] == 200)
+        #expect(merged.revokedSecretKeys["quark_cookie"] == 50)
+        #expect(merged.doubanProfile == nil)
+    }
+
     @Test func `iCloud sync preserves remote secrets and merges API endpoints`() throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lightsout-icloud-preserve-\(UUID().uuidString)", isDirectory: true)
