@@ -2,6 +2,11 @@ name: Build DMG (test)
 
 on:
   workflow_dispatch:
+  # workflow_dispatch only works once this file reaches the default branch;
+  # until then, touching this file on the test branch triggers a build.
+  push:
+    branches: [optimize-test-20261224]
+    paths: [".github/workflows/build-dmg.yml"]
 
 permissions:
   contents: read
