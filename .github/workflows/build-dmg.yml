@@ -13,7 +13,9 @@ permissions:
 
 jobs:
   build-dmg:
-    runs-on: macos-26
+    # arm64 的 macos-26 池排队严重（经常排 15 分钟以上被取消），
+    # 改用 Intel 池交叉编译 arm64，产物仍是 Apple Silicon 原生版。
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - name: Show Swift version
@@ -24,8 +26,14 @@ jobs:
           # build_app.sh pins the Command Line Tools SDK path used on the
           # author's Mac; on GitHub runners use Xcode's SDK instead.
           sed -i '' "s|export SDKROOT=.*|export SDKROOT=\"$SDKROOT\"|" scripts/build_app.sh
+          # Cross-compile for Apple Silicon on the Intel runner.
+          sed -i '' "s|swift build -c release|swift build -c release --arch arm64|" scripts/build_app.sh
+          sed -i '' "s|BUILD_DIR=\"\$ROOT_DIR/.build/release\"|BUILD_DIR=\"\$ROOT_DIR/.build/arm64-apple-macosx/release\"|" scripts/build_app.sh
+          grep -n "swift build" scripts/build_app.sh
+          grep -n "BUILD_DIR=" scripts/build_app.sh
           ./scripts/build_dmg.sh
           ls -lh dist/
+          file dist/关灯.app/Contents/MacOS/LightsOut
           for f in dist/*.dmg; do
             mv "$f" "dist/LightsOut-test-$(date +%Y%m%d)-arm64.dmg"
           done
