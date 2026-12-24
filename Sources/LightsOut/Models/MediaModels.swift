@@ -244,13 +244,7 @@ struct MediaSourceLine: Identifiable, Hashable, Codable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
-        let decodedLineTitle = c.decodeLossy(String.self, forKey: .title, default: "")
-        guard !decodedLineTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .title, in: c, debugDescription: "missing title"
-            )
-        }
-        title = decodedLineTitle
+        title = c.decodeLossy(String.self, forKey: .title, default: "")
         sourceName = c.decodeLossy(String.self, forKey: .sourceName, default: "网盘")
         provider = c.decodeLossy(CloudDriveProvider.self, forKey: .provider, default: .other)
         shareURL = try? c.decodeIfPresent(String.self, forKey: .shareURL)
@@ -334,16 +328,15 @@ struct MediaItem: Identifiable, Hashable, Codable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
-        // A record without a title is corrupt, not "未命名": throwing
-        // here lets LossyDecodableArray drop just that entry instead
-        // of resurrecting a phantom favourite/history row.
-        let decodedTitle = c.decodeLossy(String.self, forKey: .title, default: "")
-        guard !decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        // A missing/empty title means a corrupt entry: throw so the
+        // lossy-array decoder drops it instead of surfacing a phantom
+        // "未命名" favorite/history row.
+        title = try c.decode(String.self, forKey: .title)
+        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DecodingError.dataCorruptedError(
-                forKey: .title, in: c, debugDescription: "missing title"
+                forKey: .title, in: c, debugDescription: "MediaItem title is empty"
             )
         }
-        title = decodedTitle
         subtitle = try? c.decodeIfPresent(String.self, forKey: .subtitle)
         year = try? c.decodeIfPresent(Int.self, forKey: .year)
         kind = c.decodeLossy(MediaKind.self, forKey: .kind, default: .movie)
