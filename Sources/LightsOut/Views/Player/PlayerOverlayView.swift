@@ -28,6 +28,7 @@ struct PlayerOverlayView: View {
     @State private var pipController = PlayerPiPController()
     @State private var nowPlaying = NowPlayingController()
     @State private var playerLayer: AVPlayerLayer?
+    @State private var playerWindow: NSWindow?
     @State private var isPiPActive: Bool = false
     @State private var showShortcutHelp: Bool = false
     @State private var scrollMonitor: Any?
@@ -39,10 +40,12 @@ struct PlayerOverlayView: View {
     @State private var player = AVPlayer()
     @State private var timeObserver: Any?
     @State private var statusObservation: NSKeyValueObservation?
+    @State private var timeControlObs: NSKeyValueObservation?
     @State private var currentTime: Double = 0
     @State private var timeAnchorDate: Date = .now
     @State private var duration: Double = 0
     @State private var isPlaying: Bool = false
+    @State private var wantsToPlay: Bool = true
     @State private var isBuffering: Bool = true
     @State private var isSwitchingEpisode: Bool = false
     @State private var playbackRate: Float = 1.0
@@ -55,6 +58,7 @@ struct PlayerOverlayView: View {
     @State private var lastSpeedSampleAt: Date = .now
     @State private var videoResolutionText: String?
     @State private var videoFPSText: String?
+    @State private var fpsSampledGeneration: Int = -1
     @State private var videoBitrateText: String?
     @State private var bufferEmptyObs: NSKeyValueObservation?
     @State private var bufferKeepUpObs: NSKeyValueObservation?
@@ -62,6 +66,10 @@ struct PlayerOverlayView: View {
     /// superseded player item compare against this and ignore themselves, so a
     /// queued readyToPlay/failed from an old resolution can't hijack the new one.
     @State private var loadGeneration: Int = 0
+    /// Incremented on every seek(to:) call so periodic ticks don't snap the
+    /// slider back while AVPlayer is still landing on the seek target.
+    @State private var seekGeneration: Int = 0
+    @State private var isCommittingSeek: Bool = false
     /// Set first thing in teardown. Queued time-observer / Now Playing
     /// callbacks check this so they can't resurrect Control Centre info
     /// (or touch playback state) after the player has closed.
@@ -70,7 +78,6 @@ struct PlayerOverlayView: View {
     @FocusState private var isPlayerFocused: Bool
 
     @State private var controlsVisible: Bool = true
-    @State private var cursorHidden: Bool = false
     @State private var showBuffering: Bool = false
     @State private var hudIcon: String?
     @State private var hudText: String?
@@ -92,6 +99,9 @@ struct PlayerOverlayView: View {
     @State private var danmakuSearchResults: [DanmakuSearchAnime] = []
     @State private var isSearchingDanmaku: Bool = false
     @State private var danmakuStatusText: String?
+    @State private var autoMatchGeneration: Int = 0
+    @State private var autoMatchDanmakuTask: Task<Void, Never>?
+    @State private var autoMatchSubtitleTask: Task<Void, Never>?
 
     // Subtitle state
     @State private var subtitleEnabled: Bool = true
@@ -123,10 +133,13 @@ struct PlayerOverlayView: View {
             // Single tap toggles the controls, double tap pauses/resumes.
             // The single-tap action is delayed briefly so a double tap can
             // cancel it; 0.28s keeps the controls feeling responsive.
-            VideoSurfaceView(player: player) { layer in
+            VideoSurfaceView(player: player) { layer, window in
                 if playerLayer !== layer {
                     playerLayer = layer
                     pipController.prepare(playerLayer: layer)
+                }
+                if let window {
+                    playerWindow = window
                 }
             }
                 .ignoresSafeArea()
@@ -139,7 +152,7 @@ struct PlayerOverlayView: View {
                 comments: danmakuComments,
                 currentTime: currentTime,
                 timeAnchorDate: timeAnchorDate,
-                isPlaying: isPlaying,
+                isPlaying: isPlaying && !isBuffering,
                 playbackRate: playbackRate,
                 isEnabled: danmakuEnabled,
                 config: store.settings.danmaku
@@ -155,8 +168,8 @@ struct PlayerOverlayView: View {
             )
             .ignoresSafeArea()
 
-            // Buffering spinner (delayed 300ms so brief stalls don't flash)
-            if showBuffering && playbackError == nil {
+            // Buffering spinner (delayed 300ms so brief stalls don't flash; hidden while HUD is up)
+            if showBuffering && playbackError == nil && !hudVisible {
                 VStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.large)
@@ -194,6 +207,7 @@ struct PlayerOverlayView: View {
                         .tint(LightsOutTheme.accent)
 
                         Button("重试") {
+                            failedResolutionIDs.removeAll()
                             loadCurrentResolution(startAt: currentTime)
                         }
                         .buttonStyle(.bordered)
@@ -352,6 +366,7 @@ struct PlayerOverlayView: View {
         .onChange(of: subtitleEnabled) { _, newValue in if preferencesRestored { storedSubtitleEnabled = newValue ? 1 : 0 } } 
         .onAppear {
             isTornDown = false
+            wantsToPlay = true
             // Last-used preferences win over settings defaults once stored.
             danmakuEnabled = storedDanmakuEnabled >= 0
                 ? storedDanmakuEnabled == 1
@@ -366,8 +381,10 @@ struct PlayerOverlayView: View {
             }
             player.volume = volume
             player.isMuted = isMuted
-            danmakuQuery = session.item.title
-            subtitleQuery = session.item.title
+            danmakuQuery = TitleParser.extractLeadingTitle(session.item.title).isEmpty
+                ? session.item.title
+                : TitleParser.extractLeadingTitle(session.item.title)
+            subtitleQuery = danmakuQuery
             // Prefer the quality/line label chosen last time, if offered again.
             if !storedResolutionLabel.isEmpty,
                let preferred = session.resolutions.first(where: { $0.label == storedResolutionLabel }) {
@@ -380,6 +397,7 @@ struct PlayerOverlayView: View {
             setUpNowPlaying()
             installScrollMonitor()
             installFullScreenObservers()
+            setupTimeControlObserver()
             setupTimeObserver()
             loadCurrentResolution(startAt: session.resumeSeconds)
             // Write back the preferred-resolution choice made above so a
@@ -387,18 +405,35 @@ struct PlayerOverlayView: View {
             syncSessionToStore()
             revealControls()
             isPlayerFocused = true
+            startAutoMatch(resetExisting: false)
             DispatchQueue.main.async { preferencesRestored = true }
         }
         .onDisappear {
-            teardown()
+            if !isTornDown {
+                saveProgress(syncStore: true)
+                // If activePlayback was replaced (e.g. Finder opened another file),
+                // clean up any temp files owned by this superseded session.
+                if store.activePlayback?.id != session.id {
+                    cleanTempFiles(session.savedFileIDsToClean)
+                }
+                teardown()
+            }
         }
         // Auto-advance: only react when the item that finished is still the
         // player's current item (a stale item finishing after a switch is ignored).
         // SwiftUI owns this subscription, so it is removed with the view.
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { notification in
-            guard let endedItem = notification.object as? AVPlayerItem,
+            guard !isTornDown,
+                  let endedItem = notification.object as? AVPlayerItem,
                   endedItem === player.currentItem else { return }
             handlePlaybackEnded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { notification in
+            guard !isTornDown,
+                  let failedItem = notification.object as? AVPlayerItem,
+                  failedItem === player.currentItem else { return }
+            let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            handleItemFailure(error: error, resumeAt: currentTime)
         }
         .task(id: isBuffering) {
             guard isBuffering else {
@@ -491,11 +526,11 @@ struct PlayerOverlayView: View {
                 isSubtitlePanelOpen = true
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: activeSubtitle != nil ? "captions.bubble.fill" : "text.bubble")
-                    Text(activeSubtitle != nil ? "字幕已挂载" : "字幕")
+                    Image(systemName: subtitleEnabled && activeSubtitle != nil ? "captions.bubble.fill" : "text.bubble")
+                    Text(activeSubtitle != nil ? (subtitleEnabled ? "字幕已挂载" : "字幕已关") : "字幕")
                         .font(.system(size: 12, weight: .medium))
                 }
-                .foregroundStyle(activeSubtitle != nil ? LightsOutTheme.accentBright : .white)
+                .foregroundStyle(subtitleEnabled && activeSubtitle != nil ? LightsOutTheme.accentBright : .white)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .glassEffect(.regular.interactive(), in: .capsule)
@@ -541,7 +576,7 @@ struct PlayerOverlayView: View {
                     .foregroundStyle(.white.opacity(0.85))
                     .frame(width: 58, alignment: .trailing)
 
-                Slider(
+                PlayerCapsuleSlider(
                     value: Binding(
                         get: { isSeeking ? seekDraft : currentTime },
                         set: { newVal in
@@ -549,15 +584,23 @@ struct PlayerOverlayView: View {
                             seekDraft = newVal
                         }
                     ),
-                    in: 0...max(duration, 1),
+                    range: 0...max(duration, 1),
+                    fillColor: LightsOutTheme.accent,
+                    trackHeight: 4,
+                    thumbSize: 12,
                     onEditingChanged: { editing in
-                        if !editing {
-                            seek(to: seekDraft)
+                        if editing {
+                            isSeeking = true
+                            hideTask?.cancel()
+                        } else if isSeeking {
+                            let target = seekDraft
                             isSeeking = false
+                            seek(to: target)
                         }
                     }
                 )
-                .tint(LightsOutTheme.accent)
+                .disabled(duration <= 0)
+                .frame(height: 18)
 
                 Text(WatchRecord.formatTime(duration))
                     .font(.system(size: 11.5, design: .monospaced))
@@ -645,17 +688,22 @@ struct PlayerOverlayView: View {
                     .buttonStyle(.plain)
                     .help(isMuted ? "取消静音 (M)" : "静音 (M)")
                     .accessibilityLabel(isMuted ? "取消静音" : "静音")
-                    Slider(value: Binding(
-                        get: { isMuted ? 0 : Double(volume) },
-                        set: { val in
-                            volume = Float(val)
-                            isMuted = val == 0
-                            player.volume = volume
-                            player.isMuted = isMuted
-                        }
-                    ), in: 0...1)
-                    .frame(width: 78)
-                    .tint(.white)
+                    PlayerCapsuleSlider(
+                        value: Binding(
+                            get: { isMuted ? 0 : Double(volume) },
+                            set: { val in
+                                volume = Float(val)
+                                isMuted = val == 0
+                                player.volume = volume
+                                player.isMuted = isMuted
+                            }
+                        ),
+                        range: 0...1,
+                        fillColor: .white,
+                        trackHeight: 3.5,
+                        thumbSize: 10
+                    )
+                    .frame(width: 78, height: 18)
                 }
 
                 Spacer()
@@ -695,6 +743,8 @@ struct PlayerOverlayView: View {
                             Button {
                                 session.selectedResolutionID = res.id
                                 storedResolutionLabel = res.label
+                                failedResolutionIDs.removeAll()
+                                syncSessionToStore()
                                 loadCurrentResolution(startAt: currentTime)
                             } label: {
                                 HStack {
@@ -732,6 +782,7 @@ struct PlayerOverlayView: View {
                         Button {
                             playbackRate = sp
                             if isPlaying { player.rate = sp }
+                            updateNowPlaying()
                         } label: {
                             HStack {
                                 Text(sp == 1.0 ? "1.0× 正常" : String(format: "%.2g×", sp))
@@ -818,7 +869,10 @@ struct PlayerOverlayView: View {
             HStack(spacing: 10) {
                 TextField("输入片名搜索弹幕（兼容弹弹play v2 接口）", text: $danmakuQuery)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit { Task { await searchDanmaku() } }
+                    .onSubmit {
+                        guard !isSearchingDanmaku else { return }
+                        Task { await searchDanmaku() }
+                    }
                 Button(isSearchingDanmaku ? "搜索中…" : "搜索") {
                     Task { await searchDanmaku() }
                 }
@@ -846,7 +900,7 @@ struct PlayerOverlayView: View {
                                     // ScrollView scrolls it and LazyVGrid keeps long
                                     // series cheap to render.
                                     LazyVGrid(
-                                        columns: [GridItem(.adaptive(minimum: 64, maximum: 140), spacing: 6)],
+                                        columns: [GridItem(.adaptive(minimum: 108, maximum: 180), spacing: 6)],
                                         alignment: .leading,
                                         spacing: 6
                                     ) {
@@ -854,12 +908,13 @@ struct PlayerOverlayView: View {
                                             Button {
                                                 Task { await loadDanmaku(episodeID: ep.id, title: "\(anime.title) \(ep.title)") }
                                             } label: {
-                                                Text(ep.title)
+                                                Text(Self.compactDanmakuEpisodeTitle(ep.title))
                                                     .lineLimit(1)
                                                     .frame(maxWidth: .infinity)
                                             }
                                             .buttonStyle(.bordered)
                                             .controlSize(.small)
+                                            .help(ep.title)
                                         }
                                     }
                                 } else {
@@ -924,7 +979,10 @@ struct PlayerOverlayView: View {
                     Toggle("显示", isOn: $subtitleEnabled)
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                    Button("移除当前字幕") { activeSubtitle = nil }
+                    Button("移除当前字幕") {
+                        activeSubtitle = nil
+                        subtitleStatusText = nil
+                    }
                         .foregroundStyle(.red)
                 }
                 Button("完成") { isSubtitlePanelOpen = false }
@@ -935,7 +993,10 @@ struct PlayerOverlayView: View {
             HStack(spacing: 10) {
                 TextField("输入片名在线搜字幕（需先在「我的」填写 API Key）", text: $subtitleQuery)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit { Task { await searchSubtitles() } }
+                    .onSubmit {
+                        guard !isSearchingSubtitles else { return }
+                        Task { await searchSubtitles() }
+                    }
                 Button(isSearchingSubtitles ? "搜索中…" : "搜索") {
                     Task { await searchSubtitles() }
                 }
@@ -1033,8 +1094,11 @@ struct PlayerOverlayView: View {
             videoResolutionText = "\(Int(size.width.rounded()))×\(Int(size.height.rounded()))"
         }
 
-        // FPS (load lazily once when missing)
-        if videoFPSText == nil {
+        // FPS (sample at most once per loaded item generation so HLS streams
+        // with nominalFrameRate == 0 don't spawn a 1 Hz background task loop).
+        if videoFPSText == nil && fpsSampledGeneration != loadGeneration {
+            let gen = loadGeneration
+            fpsSampledGeneration = gen
             let asset = item.asset
             Task {
                 if let tracks = try? await asset.loadTracks(withMediaType: .video),
@@ -1048,6 +1112,7 @@ struct PlayerOverlayView: View {
                         formatted = String(format: "%.2ffps", fps)
                     }
                     await MainActor.run {
+                        guard !self.isTornDown, gen == self.loadGeneration else { return }
                         self.videoFPSText = formatted
                     }
                 }
@@ -1059,7 +1124,12 @@ struct PlayerOverlayView: View {
             let now = Date()
             let elapsed = now.timeIntervalSince(lastSpeedSampleAt)
             let bytes = event.numberOfBytesTransferred
-            if bytes > lastTransferredBytes && lastTransferredBytes > 0 && elapsed >= 0.3 {
+            if bytes < lastTransferredBytes {
+                // New access log event after seek / stream reconnect.
+                lastTransferredBytes = bytes
+                lastSpeedSampleAt = now
+                downloadSpeedBytesPerSec = event.observedBitrate > 0 ? event.observedBitrate / 8.0 : 0
+            } else if bytes > lastTransferredBytes && lastTransferredBytes > 0 && elapsed >= 0.3 {
                 downloadSpeedBytesPerSec = Double(bytes - lastTransferredBytes) / elapsed
                 lastTransferredBytes = bytes
                 lastSpeedSampleAt = now
@@ -1069,6 +1139,8 @@ struct PlayerOverlayView: View {
                 if event.observedBitrate > 0 {
                     downloadSpeedBytesPerSec = event.observedBitrate / 8.0
                 }
+            } else if bytes == lastTransferredBytes && elapsed >= 2.0 {
+                downloadSpeedBytesPerSec = 0
             } else if event.observedBitrate > 0 {
                 downloadSpeedBytesPerSec = event.observedBitrate / 8.0
             }
@@ -1085,6 +1157,7 @@ struct PlayerOverlayView: View {
     private func loadCurrentResolution(startAt: Double) {
         loadGeneration += 1
         let generation = loadGeneration
+        isCommittingSeek = false
         playbackError = nil
         isBuffering = true
         downloadSpeedBytesPerSec = 0
@@ -1107,6 +1180,7 @@ struct PlayerOverlayView: View {
         }
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 5
 
         statusObservation?.invalidate()
         bufferEmptyObs?.invalidate()
@@ -1117,7 +1191,7 @@ struct PlayerOverlayView: View {
                 // Ignore callbacks queued by an item that has since been replaced
                 // (rapid quality/episode switching), otherwise a stale readyToPlay
                 // or failed could restart or auto-switch away from the new item.
-                guard generation == loadGeneration, observed === player.currentItem else { return }
+                guard !isTornDown, generation == loadGeneration, observed === player.currentItem else { return }
                 switch observed.status {
                 case .readyToPlay:
                     isBuffering = false
@@ -1125,23 +1199,24 @@ struct PlayerOverlayView: View {
                     if dur.isFinite && dur > 0 { duration = dur }
                     samplePlaybackStats(for: observed)
                     if startAt > 2 {
-                        await player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
-                        guard generation == loadGeneration, observed === player.currentItem else { return }
+                        let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
+                        await player.seek(
+                            to: CMTime(seconds: startAt, preferredTimescale: 600),
+                            toleranceBefore: tolerance,
+                            toleranceAfter: tolerance
+                        )
+                        guard !isTornDown, generation == loadGeneration, observed === player.currentItem else { return }
                     }
-                    player.play()
-                    player.rate = playbackRate
-                    isPlaying = true
-                case .failed:
-                    failedResolutionIDs.insert(res.id)
-                    if let fallback = session.resolutions.first(where: { !failedResolutionIDs.contains($0.id) }) {
-                        let prevLabel = res.label
-                        session.selectedResolutionID = fallback.id
-                        store.showToast("「\(prevLabel)」无法直接解码，已自动切换至「\(fallback.label)」")
-                        loadCurrentResolution(startAt: max(startAt, currentTime))
+                    if wantsToPlay {
+                        player.playImmediately(atRate: playbackRate)
+                        isPlaying = true
                     } else {
-                        isBuffering = false
-                        playbackError = observed.error?.localizedDescription ?? "当前编码或格式无法直接内嵌播放，建议点击「用第三方打开」。"
+                        player.pause()
+                        isPlaying = false
                     }
+                    updateNowPlaying()
+                case .failed:
+                    handleItemFailure(error: observed.error, resumeAt: max(startAt, currentTime))
                 default:
                     break
                 }
@@ -1150,15 +1225,15 @@ struct PlayerOverlayView: View {
 
         bufferEmptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { observed, _ in
             Task { @MainActor in
-                guard generation == loadGeneration, observed === player.currentItem else { return }
-                if observed.isPlaybackBufferEmpty && observed.status == .readyToPlay {
+                guard !isTornDown, generation == loadGeneration, observed === player.currentItem else { return }
+                if observed.isPlaybackBufferEmpty && observed.status == .readyToPlay && wantsToPlay {
                     isBuffering = true
                 }
             }
         }
         bufferKeepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { observed, _ in
             Task { @MainActor in
-                guard generation == loadGeneration, observed === player.currentItem else { return }
+                guard !isTornDown, generation == loadGeneration, observed === player.currentItem else { return }
                 if observed.isPlaybackLikelyToKeepUp {
                     isBuffering = false
                 }
@@ -1168,9 +1243,57 @@ struct PlayerOverlayView: View {
         player.replaceCurrentItem(with: item)
     }
 
+    private func handleItemFailure(error: Error?, resumeAt: Double) {
+        if let res = session.currentResolution {
+            failedResolutionIDs.insert(res.id)
+            if let fallback = session.resolutions.first(where: { !failedResolutionIDs.contains($0.id) }) {
+                let prevLabel = res.label
+                session.selectedResolutionID = fallback.id
+                syncSessionToStore()
+                store.showToast("「\(prevLabel)」无法直接解码，已自动切换至「\(fallback.label)」")
+                loadCurrentResolution(startAt: resumeAt)
+                return
+            }
+        }
+        isBuffering = false
+        isPlaying = false
+        playbackError = error?.localizedDescription ?? "当前编码或格式无法直接内嵌播放，建议点击「用第三方打开」。"
+        updateNowPlaying()
+    }
+
+    private func setupTimeControlObserver() {
+        timeControlObs?.invalidate()
+        timeControlObs = player.observe(\.timeControlStatus, options: [.new]) { observed, _ in
+            Task { @MainActor in
+                guard !isTornDown else { return }
+                switch observed.timeControlStatus {
+                case .playing:
+                    isPlaying = true
+                    isBuffering = false
+                case .waitingToPlayAtSpecifiedRate:
+                    isPlaying = wantsToPlay
+                    if wantsToPlay {
+                        isBuffering = true
+                    }
+                case .paused:
+                    isPlaying = false
+                    if observed.currentItem?.status != .unknown {
+                        isBuffering = false
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+
     private func setupTimeObserver() {
+        if let existing = timeObserver {
+            player.removeTimeObserver(existing)
+            timeObserver = nil
+        }
         timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.4, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.2, preferredTimescale: 600),
             queue: .main
         ) { time in
             Task { @MainActor in
@@ -1187,7 +1310,7 @@ struct PlayerOverlayView: View {
                     lastNowPlayingUpdateAt = .now
                     updateNowPlaying()
                 }
-                guard !isSeeking else { return } 
+                guard !isSeeking, !isCommittingSeek else { return }
                 let secs = time.seconds
                 guard secs.isFinite else { return }
                 currentTime = secs
@@ -1195,23 +1318,45 @@ struct PlayerOverlayView: View {
                 if let dur = player.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
                     duration = dur
                 }
-                isPlaying = player.rate > 0.01
+                // Use timeControlStatus rather than raw `rate > 0`: while a
+                // remote stream is briefly buffering (.waitingToPlayAtSpecifiedRate),
+                // rate is 0 even though the user wants it to play.
+                switch player.timeControlStatus {
+                case .playing:
+                    isPlaying = true
+                    isBuffering = false
+                case .waitingToPlayAtSpecifiedRate:
+                    isPlaying = wantsToPlay
+                    if wantsToPlay { isBuffering = true }
+                case .paused:
+                    isPlaying = false
+                    if player.currentItem?.status != .unknown {
+                        isBuffering = false
+                    }
+                @unknown default:
+                    isPlaying = player.rate > 0.01
+                }
                 if abs(secs - lastSaveTick) >= 5.0 && secs > 3 {
                     lastSaveTick = secs
-                    saveProgress()
+                    // Don't mutate store.activePlayback on every 5s tick, which would
+                    // trigger a full ContentView/PlayerOverlayView body re-evaluation.
+                    saveProgress(syncStore: false)
                 }
             }
         }
     }
 
     private func togglePlayPause() {
+        guard playbackError == nil else { return }
         if isPlaying {
+            wantsToPlay = false
             player.pause()
             isPlaying = false
-            saveProgress()
+            isBuffering = false
+            saveProgress(syncStore: true)
         } else {
-            player.play()
-            player.rate = playbackRate
+            wantsToPlay = true
+            player.playImmediately(atRate: playbackRate)
             isPlaying = true
         }
         showHUD(icon: isPlaying ? "play.fill" : "pause.fill")
@@ -1220,10 +1365,20 @@ struct PlayerOverlayView: View {
     }
 
     private func seek(by delta: Double) {
-        seek(to: min(max(currentTime + delta, 0), max(duration, 0)))
+        guard duration > 0 else { return }
+        seek(to: min(max(currentTime + delta, 0), duration))
+        let secs = Int(abs(delta).rounded())
+        let icon: String
+        if secs == 10 {
+            icon = delta < 0 ? "gobackward.10" : "goforward.10"
+        } else if secs == 15 {
+            icon = delta < 0 ? "gobackward.15" : "goforward.15"
+        } else {
+            icon = delta < 0 ? "gobackward" : "goforward"
+        }
         showHUD(
-            icon: delta < 0 ? "gobackward.10" : "goforward.10",
-            text: delta < 0 ? "-10 秒" : "+10 秒"
+            icon: icon,
+            text: delta < 0 ? "-\(secs) 秒" : "+\(secs) 秒"
         )
     }
 
@@ -1258,22 +1413,48 @@ struct PlayerOverlayView: View {
         }
     }
 
-    /// NSCursor hide/unhide is reference-counted; the Bool guard keeps
-    /// our calls strictly paired.
+    /// Uses `setHiddenUntilMouseMoves` instead of reference-counted
+    /// `NSCursor.hide()` so moving the mouse anywhere immediately restores
+    /// the cursor and it can never stay permanently invisible.
     private func setCursorHidden(_ hidden: Bool) {
-        guard cursorHidden != hidden else { return }
-        cursorHidden = hidden
         if hidden {
-            NSCursor.hide()
+            guard NSApp.isActive,
+                  isPlaying,
+                  !isSeeking,
+                  !isDanmakuPanelOpen,
+                  !isSubtitlePanelOpen,
+                  !showShortcutHelp,
+                  let window = playerWindow ?? NSApp.keyWindow,
+                  window.isKeyWindow,
+                  window.frame.contains(NSEvent.mouseLocation) else {
+                return
+            }
+            NSCursor.setHiddenUntilMouseMoves(true)
         } else {
-            NSCursor.unhide()
+            NSCursor.setHiddenUntilMouseMoves(false)
         }
     }
 
     private func seek(to seconds: Double) {
-        currentTime = seconds
+        let clamped = duration > 0 ? min(max(seconds, 0), duration) : max(seconds, 0)
+        let shouldResume = wantsToPlay && isPlaying
+        let gen = loadGeneration
+        seekGeneration += 1
+        let sGen = seekGeneration
+        isCommittingSeek = true
+        currentTime = clamped
         timeAnchorDate = .now
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak player] finished in
+            Task { @MainActor in
+                if sGen == seekGeneration {
+                    isCommittingSeek = false
+                }
+                guard finished, !isTornDown, gen == loadGeneration, shouldResume, wantsToPlay else { return }
+                player?.playImmediately(atRate: playbackRate)
+            }
+        }
         revealControls()
     }
 
@@ -1285,10 +1466,28 @@ struct PlayerOverlayView: View {
             guard !isSwitchingEpisode else { return }
             Task { await switchToEpisode(episodeList[idx + 1]) }
         } else {
-            saveProgress()
+            saveProgress(syncStore: true)
+            wantsToPlay = false
             isPlaying = false
             isBuffering = false
+            updateNowPlaying()
             revealControls()
+        }
+    }
+
+    private func cleanTempFiles(_ ids: [String]) {
+        guard store.settings.autoCleanTempFolder,
+              !ids.isEmpty,
+              let cookie = store.quarkCookie, !cookie.isEmpty else { return }
+        Task {
+            do {
+                try await QuarkClient.shared.deleteFiles(fileIDs: ids, cookie: cookie)
+                await MainActor.run {
+                    store.tempFileIDs.removeAll { ids.contains($0) }
+                }
+            } catch {
+                AppLog.failure(.quark, "清理临时转存文件", error)
+            }
         }
     }
 
@@ -1297,15 +1496,19 @@ struct PlayerOverlayView: View {
         isSwitchingEpisode = true
         defer { isSwitchingEpisode = false }
 
-        saveProgress()
+        saveProgress(syncStore: true)
         let oldTempIDs = session.savedFileIDsToClean
+        var newTempIDs: [String] = []
 
         do {
             var newResolutions: [PlayableResolution] = []
-            var newTempIDs: [String] = []
+            var nextLocalURL: URL?
 
             if let direct = nextEpisode.streamURL, !direct.isEmpty {
                 newResolutions = [PlayableResolution(id: "direct", label: "直连", url: direct, headers: [:])]
+                if let url = URL(string: direct), url.isFileURL {
+                    nextLocalURL = url
+                }
             } else {
                 guard let cookie = store.quarkCookie, !cookie.isEmpty else {
                     store.showToast("请先登录网盘账号", isError: true)
@@ -1321,6 +1524,7 @@ struct PlayerOverlayView: View {
                             passcode: session.sourceLine?.passcode,
                             cookie: cookie
                         )
+                        guard !isTornDown else { return }
                         pwdID = listing.pwdID
                         stoken = listing.stoken
                         session.sourceLine?.sharePwdID = pwdID
@@ -1330,6 +1534,7 @@ struct PlayerOverlayView: View {
                         throw QuarkError.invalidShareLink
                     }
                     let tempDirID = try await QuarkClient.shared.ensureFolder(named: store.settings.tempFolderName, cookie: cookie)
+                    guard !isTornDown else { return }
                     let saved = try await QuarkClient.shared.saveShareFile(
                         pwdID: pwdID,
                         stoken: stoken,
@@ -1342,6 +1547,10 @@ struct PlayerOverlayView: View {
                     targetFileID = firstSaved
                     newTempIDs = saved
                     store.trackTempFileIDs(saved)
+                    if isTornDown {
+                        cleanTempFiles(newTempIDs)
+                        return
+                    }
                 } else if let fid = nextEpisode.fileId {
                     targetFileID = fid
                 } else {
@@ -1354,19 +1563,16 @@ struct PlayerOverlayView: View {
                 )
             }
 
-            if store.settings.autoCleanTempFolder,
-               !oldTempIDs.isEmpty,
-               let cookie = store.quarkCookie, !cookie.isEmpty {
-                Task {
-                    try? await QuarkClient.shared.deleteFiles(fileIDs: oldTempIDs, cookie: cookie)
-                    await MainActor.run {
-                        store.tempFileIDs.removeAll { oldTempIDs.contains($0) }
-                    }
-                }
+            if isTornDown {
+                cleanTempFiles(newTempIDs)
+                return
             }
+
+            cleanTempFiles(oldTempIDs)
 
             let resume = store.resumePosition(for: session.item.id, episodeID: nextEpisode.id)
             session.episode = nextEpisode
+            session.localFileURL = nextLocalURL
             session.resolutions = newResolutions
             session.selectedResolutionID = newResolutions.first(where: { $0.label == storedResolutionLabel })?.id
                 ?? newResolutions.first?.id ?? "original"
@@ -1377,14 +1583,53 @@ struct PlayerOverlayView: View {
             // window rebuilds this view from store.activePlayback, which
             // must point at the new episode, not the one first opened.
             syncSessionToStore()
+            wantsToPlay = true
             currentTime = 0
             duration = 0
             lastSaveTick = 0
             loadCurrentResolution(startAt: resume)
+            startAutoMatch(resetExisting: true)
             store.showToast("正在播放：\(nextEpisode.title)")
         } catch {
-            store.showToast("切换下一集失败：\(error.localizedDescription)", isError: true)
+            if !newTempIDs.isEmpty {
+                cleanTempFiles(newTempIDs)
+            }
+            guard !isTornDown else { return }
+            store.showToast("切换剧集失败：\(error.localizedDescription)", isError: true)
         }
+    }
+
+    private enum DroppedFileResult: Sendable {
+        case subtitle(fileName: String, ext: String, cues: [SubtitleCue])
+        case danmaku(fileName: String, comments: [DanmakuComment])
+        case readFailed(fileName: String, isSubtitle: Bool)
+        case unsupported(ext: String)
+    }
+
+    nonisolated private static func loadDroppedFile(at url: URL) async -> DroppedFileResult {
+        let ext = url.pathExtension.lowercased()
+        let fileName = url.lastPathComponent
+        return await Task.detached(priority: .userInitiated) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+            if ["srt", "ass", "ssa", "vtt"].contains(ext) {
+                guard let data = try? Data(contentsOf: url) else {
+                    return .readFailed(fileName: fileName, isSubtitle: true)
+                }
+                return .subtitle(fileName: fileName, ext: ext, cues: SubtitleParser.parse(data: data, fileExtension: ext))
+            } else if ext == "xml" || ext == "json" {
+                guard let data = try? Data(contentsOf: url) else {
+                    return .readFailed(fileName: fileName, isSubtitle: false)
+                }
+                let parsed = ext == "json"
+                    ? DanmakuService.parseCommentsResponse(data: data)
+                    : DanmakuXMLParser.parse(data: data)
+                return .danmaku(fileName: fileName, comments: parsed)
+            } else {
+                return .unsupported(ext: ext)
+            }
+        }.value
     }
 
     private func handleDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
@@ -1400,37 +1645,54 @@ struct PlayerOverlayView: View {
             } else {
                 url = nil
             }
-            guard let url, let data = try? Data(contentsOf: url) else { return }
-            let ext = url.pathExtension.lowercased()
+            guard let url else { return }
             Task { @MainActor in
-                if ["srt", "ass", "ssa", "vtt"].contains(ext) {
-                    let cues = SubtitleParser.parse(data: data, fileExtension: ext)
+                let result = await Self.loadDroppedFile(at: url)
+                guard !isTornDown else { return }
+                switch result {
+                case let .subtitle(fileName, ext, cues):
+                    guard !cues.isEmpty else {
+                        store.showToast("未能从「\(fileName)」解析到有效字幕", isError: true)
+                        return
+                    }
                     activeSubtitle = SubtitleTrack(
                         id: "drop-\(UUID().uuidString)",
-                        title: url.lastPathComponent,
+                        title: fileName,
                         language: "本地",
                         format: ext,
                         cues: cues,
                         sourceName: "拖入文件"
                     )
                     subtitleEnabled = true
-                    store.showToast("已加载字幕：\(url.lastPathComponent)（\(cues.count) 行）")
-                } else if ext == "xml" || ext == "json" {
-                    let parsed = ext == "json"
-                        ? DanmakuService.parseCommentsResponse(data: data)
-                        : DanmakuXMLParser.parse(data: data)
+                    subtitleStatusText = "已加载字幕：\(fileName)（\(cues.count) 行）"
+                    store.showToast("已加载字幕：\(fileName)（\(cues.count) 行）")
+                case let .danmaku(fileName, parsed):
+                    guard !parsed.isEmpty else {
+                        store.showToast("未能从「\(fileName)」解析到有效弹幕", isError: true)
+                        return
+                    }
                     danmakuComments = parsed
                     danmakuEnabled = true
+                    danmakuStatusText = "已拖入加载 \(parsed.count) 条弹幕"
                     store.showToast("已加载弹幕：\(parsed.count) 条")
+                case let .readFailed(fileName, isSubtitle):
+                    store.showToast("无法读取\(isSubtitle ? "字幕" : "弹幕")文件：\(fileName)", isError: true)
+                case let .unsupported(ext):
+                    store.showToast("不支持拖入 .\(ext.isEmpty ? "未知" : ext) 文件（仅支持 srt / ass / vtt 字幕与 xml / json 弹幕）", isError: true)
                 }
             }
         }
         return true
     }
 
-    private func adjustVolume(by delta: Float) {
-        volume = min(max(volume + delta, 0), 1)
-        isMuted = volume == 0
+    private func adjustVolume(by delta: Float, showHUDWhenClamped: Bool = true) {
+        let newVolume = min(max(volume + delta, 0), 1)
+        let newMuted = newVolume == 0
+        if !showHUDWhenClamped && abs(newVolume - volume) < 0.0001 && newMuted == isMuted {
+            return
+        }
+        volume = newVolume
+        isMuted = newMuted
         player.volume = volume
         player.isMuted = isMuted
         showHUD(
@@ -1438,18 +1700,19 @@ struct PlayerOverlayView: View {
             text: "\(Int((volume * 100).rounded()))%"
         )
         revealControls()
-    } 
+    }
 
     private func stepSpeed(_ direction: Int) {
         guard let idx = speeds.firstIndex(where: { abs($0 - playbackRate) < 0.01 }) else { return }
         let next = min(max(idx + direction, 0), speeds.count - 1)
         playbackRate = speeds[next]
         if isPlaying { player.rate = playbackRate }
+        updateNowPlaying()
         store.showToast(String(format: "倍速 %.2g×", playbackRate))
     }
 
     private func toggleFullScreen() {
-        NSApp.keyWindow?.toggleFullScreen(nil)
+        (playerWindow ?? NSApp.keyWindow)?.toggleFullScreen(nil)
     }
 
     private func openInExternalPlayer() {
@@ -1464,9 +1727,14 @@ struct PlayerOverlayView: View {
         )
         switch outcome {
         case let .success(appName):
+            wantsToPlay = false
             player.pause()
             isPlaying = false
+            isBuffering = false
+            updateNowPlaying()
             store.showToast("已交给「\(appName)」打开")
+        case .failure(.cancelled):
+            break
         case let .failure(err):
             store.showToast(err.localizedDescription, isError: true)
         }
@@ -1481,7 +1749,7 @@ struct PlayerOverlayView: View {
         hideTask?.cancel()
         hideTask = Task {
             try? await Task.sleep(for: .seconds(3.2))
-            guard !Task.isCancelled, isPlaying, !isDanmakuPanelOpen, !isSubtitlePanelOpen, !showShortcutHelp else { return }
+            guard !Task.isCancelled, isPlaying, !isSeeking, !isDanmakuPanelOpen, !isSubtitlePanelOpen, !showShortcutHelp else { return }
             withAnimation(.easeIn(duration: 0.25)) {
                 controlsVisible = false
             }
@@ -1490,9 +1758,11 @@ struct PlayerOverlayView: View {
         }
     }
 
-    private func saveProgress() {
+    private func saveProgress(syncStore: Bool = true) {
         guard currentTime > 2 else {
-            syncSessionToStore()
+            if syncStore {
+                syncSessionToStore()
+            }
             return
         }
         store.recordProgress(
@@ -1505,9 +1775,11 @@ struct PlayerOverlayView: View {
         // resumePosition applies the finished/near-start rules, so a
         // reopened window restarts finished items instead of landing on
         // the final seconds.
-        syncSessionToStore(
-            resumeSeconds: store.resumePosition(for: session.item.id, episodeID: session.episode?.id)
-        )
+        if syncStore {
+            syncSessionToStore(
+                resumeSeconds: store.resumePosition(for: session.item.id, episodeID: session.episode?.id)
+            )
+        }
     }
 
     /// Mirror the player's local session back into the store (same id, so
@@ -1524,19 +1796,9 @@ struct PlayerOverlayView: View {
     }
 
     private func closePlayer() {
-        saveProgress()
+        saveProgress(syncStore: true)
         teardown()
-        if store.settings.autoCleanTempFolder,
-           !session.savedFileIDsToClean.isEmpty,
-           let cookie = store.quarkCookie, !cookie.isEmpty {
-            let ids = session.savedFileIDsToClean
-            Task {
-                try? await QuarkClient.shared.deleteFiles(fileIDs: ids, cookie: cookie)
-                await MainActor.run {
-                    store.tempFileIDs.removeAll { ids.contains($0) }
-                }
-            }
-        }
+        cleanTempFiles(session.savedFileIDsToClean)
         onClose()
     }
 
@@ -1546,7 +1808,15 @@ struct PlayerOverlayView: View {
         // info back after clear() below.
         isTornDown = true
         loadGeneration += 1
+        seekGeneration += 1
+        isCommittingSeek = false
+        isSeeking = false
         hudGeneration += 1
+        autoMatchGeneration += 1
+        autoMatchDanmakuTask?.cancel()
+        autoMatchDanmakuTask = nil
+        autoMatchSubtitleTask?.cancel()
+        autoMatchSubtitleTask = nil
         if let observer = timeObserver {
             player.removeTimeObserver(observer)
             timeObserver = nil
@@ -1567,11 +1837,14 @@ struct PlayerOverlayView: View {
         hideTask?.cancel()
         statusObservation?.invalidate()
         statusObservation = nil
+        timeControlObs?.invalidate()
+        timeControlObs = nil
         bufferEmptyObs?.invalidate()
         bufferEmptyObs = nil
         bufferKeepUpObs?.invalidate()
         bufferKeepUpObs = nil
         player.pause()
+        player.replaceCurrentItem(with: nil)
     }
 
     // MARK: - Gestures, PiP, Now Playing, scroll volume
@@ -1649,11 +1922,14 @@ struct PlayerOverlayView: View {
     }
 
     /// Scroll wheel / trackpad two-finger scroll adjusts volume with HUD.
-    /// Ignored while a panel or the shortcut sheet is open so lists can scroll.
+    /// Ignored while a panel, sheet, modal, or the shortcut sheet is open so lists can scroll.
     private func installScrollMonitor() {
         guard scrollMonitor == nil else { return }
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-            guard event.window === NSApp.keyWindow,
+            guard let targetWindow = playerWindow ?? NSApp.mainWindow,
+                  event.window === targetWindow,
+                  targetWindow.attachedSheet == nil,
+                  NSApp.modalWindow == nil,
                   !isDanmakuPanelOpen, !isSubtitlePanelOpen, !showShortcutHelp else {
                 return event
             }
@@ -1662,7 +1938,7 @@ struct PlayerOverlayView: View {
             let step: Float = event.hasPreciseScrollingDeltas
                 ? Float(delta) * 0.0025
                 : Float(delta) * 0.04
-            adjustVolume(by: step)
+            adjustVolume(by: step, showHUDWhenClamped: false)
             return nil
         }
     }
@@ -1671,25 +1947,33 @@ struct PlayerOverlayView: View {
         guard fullScreenObservers.isEmpty else { return }
         let center = NotificationCenter.default
         fullScreenObservers = [
-            center.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: nil, queue: .main) { _ in
-                Task { @MainActor in updateTrafficLightsForFullScreen() }
+            center.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: nil, queue: .main) { notification in
+                MainActor.assumeIsolated {
+                    let notifWindow = notification.object as? NSWindow
+                    if let playerWindow, let notifWindow, notifWindow !== playerWindow { return }
+                    updateTrafficLightsForFullScreen(in: notifWindow)
+                }
             },
-            center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: nil, queue: .main) { _ in
-                Task { @MainActor in setTrafficLightsHidden(false) }
+            center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: nil, queue: .main) { notification in
+                MainActor.assumeIsolated {
+                    let notifWindow = notification.object as? NSWindow
+                    if let playerWindow, let notifWindow, notifWindow !== playerWindow { return }
+                    setTrafficLightsHidden(false, in: notifWindow)
+                }
             },
         ]
     }
 
     /// In full screen the traffic lights follow the controls: hidden while
     /// immersed, back when controls show. Always restored on exit/teardown.
-    private func updateTrafficLightsForFullScreen() {
-        guard let window = NSApp.keyWindow else { return }
+    private func updateTrafficLightsForFullScreen(in targetWindow: NSWindow? = nil) {
+        guard let window = targetWindow ?? playerWindow ?? NSApp.keyWindow ?? NSApp.mainWindow else { return }
         let isFullScreen = window.styleMask.contains(.fullScreen)
-        setTrafficLightsHidden(isFullScreen && !controlsVisible)
+        setTrafficLightsHidden(isFullScreen && !controlsVisible, in: window)
     }
 
-    private func setTrafficLightsHidden(_ hidden: Bool) {
-        guard let window = NSApp.keyWindow else { return }
+    private func setTrafficLightsHidden(_ hidden: Bool, in targetWindow: NSWindow? = nil) {
+        guard let window = targetWindow ?? playerWindow ?? NSApp.keyWindow ?? NSApp.mainWindow else { return }
         for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             window.standardWindowButton(type)?.isHidden = hidden
         }
@@ -1775,8 +2059,10 @@ struct PlayerOverlayView: View {
         activeDanmakuSource = nil
         defer { isSearchingDanmaku = false }
 
-        var errors: [String] = []
+        var statuses: [String] = []
+        var foundAny = false
         for cred in creds {
+            let label = Self.danmakuSourceLabel(name: cred.name, url: cred.serverURL, allCreds: creds)
             do {
                 let results = try await danmakuService.searchAnime(
                     keyword: kw,
@@ -1787,20 +2073,252 @@ struct PlayerOverlayView: View {
                 if !results.isEmpty {
                     danmakuSearchResults = results
                     activeDanmakuSource = cred
-                    if !errors.isEmpty {
-                        danmakuStatusText = "已从「\(cred.name)」找到 \(results.count) 个结果"
+                    foundAny = true
+                    if !statuses.isEmpty {
+                        statuses.append("已从「\(label)」找到 \(results.count) 个结果")
+                        danmakuStatusText = statuses.joined(separator: "\n")
                     }
                     return
+                } else {
+                    statuses.append("\(label)：未找到匹配结果")
                 }
             } catch {
-                errors.append("\(cred.name)：\(error.localizedDescription)")
+                statuses.append("\(label)：\(error.localizedDescription)")
             }
         }
 
-        if errors.isEmpty {
-            danmakuStatusText = "所有弹幕接口均未找到匹配结果，可尝试简化片名或改用本地 XML 导入。"
-        } else {
-            danmakuStatusText = errors.joined(separator: "\n")
+        if !foundAny {
+            if statuses.isEmpty {
+                danmakuStatusText = "所有弹幕接口均未找到匹配结果，可尝试简化片名或改用本地 XML 导入。"
+            } else {
+                danmakuStatusText = statuses.joined(separator: "\n")
+            }
+        }
+    }
+
+    private static func danmakuSourceLabel(
+        name: String,
+        url: String,
+        allCreds: [(name: String, serverURL: String, appID: String, appSecret: String)]
+    ) -> String {
+        let duplicates = allCreds.filter { $0.name == name }.count > 1
+        guard duplicates, let host = URL(string: url)?.host, !host.isEmpty else {
+            return name
+        }
+        return "\(name) (\(host))"
+    }
+
+    private static func compactDanmakuEpisodeTitle(_ raw: String) -> String {
+        // Turn "【qq】第1集 切尔诺贝利" into "第1集 切尔诺贝利" (or "【qq】第1集" when short)
+        let stripped = raw.replacing(#/^【[^】]+】\s*/#, with: "")
+        return stripped.isEmpty ? raw : stripped
+    }
+
+    // MARK: - Background Auto-Match (Danmaku & Subtitle)
+
+    private var isSeriesContext: Bool {
+        session.item.kind == .series || session.item.kind == .anime || episodeList.count > 1
+    }
+
+    private var currentEpisodeNumberForMatch: Int? {
+        guard let ep = session.episode else { return nil }
+        if let parsed = DanmakuService.episodeNumber(in: ep.title) {
+            return parsed
+        }
+        return isSeriesContext && ep.index > 0 ? ep.index : nil
+    }
+
+    private func startAutoMatch(resetExisting: Bool) {
+        autoMatchGeneration += 1
+        let generation = autoMatchGeneration
+        autoMatchDanmakuTask?.cancel()
+        autoMatchSubtitleTask?.cancel()
+
+        if resetExisting {
+            danmakuComments = []
+            danmakuSearchResults = []
+            danmakuStatusText = nil
+            activeDanmakuSource = nil
+            activeSubtitle = nil
+            subtitleResults = []
+            subtitleStatusText = nil
+        }
+
+        let targetItem = session.item
+        let targetEpisode = session.episode
+        let episodeNumber = currentEpisodeNumberForMatch
+        let cleanQuery = TitleParser.extractLeadingTitle(targetItem.title).isEmpty
+            ? targetItem.title
+            : TitleParser.extractLeadingTitle(targetItem.title)
+        let preferSeries = isSeriesContext
+
+        if store.settings.danmaku.autoMatchOnPlay && danmakuComments.isEmpty {
+            let creds = store.activeDanmakuCredentials()
+            if !creds.isEmpty {
+                autoMatchDanmakuTask = Task { @MainActor in
+                    await runAutoMatchDanmaku(
+                        generation: generation,
+                        query: cleanQuery,
+                        year: targetItem.year,
+                        episodeNumber: episodeNumber,
+                        preferSeries: preferSeries,
+                        creds: creds
+                    )
+                }
+            }
+        }
+
+        if store.settings.subtitle.autoMatchOnPlay && activeSubtitle == nil {
+            let subCred = store.activeSubtitleCredentials()
+            if !subCred.openSubtitlesKey.isEmpty || !subCred.assrtKey.isEmpty {
+                let candidates = TitleParser.posterSearchCandidates(
+                    title: targetItem.title,
+                    subtitle: targetItem.subtitle,
+                    episodeTitle: targetEpisode?.title,
+                    year: targetItem.year
+                ).map(\.query)
+                let queries = candidates.isEmpty ? [cleanQuery] : Array(candidates.prefix(3))
+                autoMatchSubtitleTask = Task { @MainActor in
+                    await runAutoMatchSubtitle(
+                        generation: generation,
+                        queries: queries,
+                        episodeNumber: episodeNumber,
+                        subCred: subCred
+                    )
+                }
+            }
+        }
+    }
+
+    private func runAutoMatchDanmaku(
+        generation: Int,
+        query: String,
+        year: Int?,
+        episodeNumber: Int?,
+        preferSeries: Bool,
+        creds: [(name: String, serverURL: String, appID: String, appSecret: String)]
+    ) async {
+        for cred in creds {
+            guard !Task.isCancelled, !isTornDown, generation == autoMatchGeneration else { return }
+            do {
+                let animes = try await danmakuService.searchAnime(
+                    keyword: query,
+                    serverURL: cred.serverURL,
+                    appID: cred.appID,
+                    appSecret: cred.appSecret
+                )
+                guard let anime = DanmakuService.pickBestAnime(
+                    from: animes,
+                    targetTitle: query,
+                    year: year,
+                    preferSeries: preferSeries
+                ) else { continue }
+
+                var episodes = anime.episodes
+                if episodes.isEmpty {
+                    episodes = (try? await danmakuService.fetchEpisodes(
+                        animeID: anime.id,
+                        serverURL: cred.serverURL,
+                        appID: cred.appID,
+                        appSecret: cred.appSecret
+                    )) ?? []
+                }
+                guard let ep = DanmakuService.pickBestEpisode(from: episodes, episodeNumber: episodeNumber) else {
+                    continue
+                }
+                guard !Task.isCancelled, !isTornDown, generation == autoMatchGeneration else { return }
+                let loaded = try await danmakuService.fetchComments(
+                    episodeID: ep.id,
+                    serverURL: cred.serverURL,
+                    appID: cred.appID,
+                    appSecret: cred.appSecret
+                )
+                guard !loaded.isEmpty, !Task.isCancelled, !isTornDown, generation == autoMatchGeneration else {
+                    continue
+                }
+                // Respect user loading danmaku manually while auto-match was running.
+                guard danmakuComments.isEmpty else { return }
+                activeDanmakuSource = cred
+                danmakuSearchResults = animes
+                danmakuComments = loaded
+                danmakuStatusText = "已自动匹配「\(anime.title)」\(Self.compactDanmakuEpisodeTitle(ep.title))（\(loaded.count) 条）"
+                if danmakuEnabled {
+                    store.showToast("已自动加载弹幕 \(loaded.count) 条")
+                }
+                return
+            } catch {
+                AppLog.failure(.danmaku, "自动匹配弹幕(\(cred.name))", error)
+                continue
+            }
+        }
+    }
+
+    private func runAutoMatchSubtitle(
+        generation: Int,
+        queries: [String],
+        episodeNumber: Int?,
+        subCred: (config: SubtitleConfig, openSubtitlesKey: String, assrtKey: String)
+    ) async {
+        let preferBilingual = store.settings.subtitle.preferBilingual
+        var collected: [SubtitleSearchResult] = []
+        var seen = Set<String>()
+
+        for q in queries {
+            guard !Task.isCancelled, !isTornDown, generation == autoMatchGeneration else { return }
+            let outcome = await subtitleService.search(
+                query: q,
+                config: subCred.config,
+                openSubtitlesAPIKey: subCred.openSubtitlesKey,
+                assrtAPIKey: subCred.assrtKey
+            )
+            for item in outcome.results where seen.insert(item.id).inserted {
+                collected.append(item)
+            }
+            // Stop searching fallback queries early if we already found a bilingual hit.
+            if let best = SubtitleService.pickBestSubtitle(
+                from: collected,
+                episodeNumber: episodeNumber,
+                preferBilingual: preferBilingual
+            ), best.label == "中英双语字幕" {
+                break
+            }
+        }
+
+        guard !collected.isEmpty, !Task.isCancelled, !isTornDown, generation == autoMatchGeneration else { return }
+        guard activeSubtitle == nil else { return }
+
+        let ranked = SubtitleService.rankedSubtitles(
+            from: collected,
+            episodeNumber: episodeNumber,
+            preferBilingual: preferBilingual
+        )
+        for picked in ranked.prefix(4) {
+            guard !Task.isCancelled, !isTornDown, generation == autoMatchGeneration else { return }
+            guard activeSubtitle == nil else { return }
+            do {
+                let track = try await subtitleService.downloadTrack(
+                    result: picked.result,
+                    config: subCred.config,
+                    openSubtitlesAPIKey: subCred.openSubtitlesKey,
+                    assrtAPIKey: subCred.assrtKey,
+                    episodeNumber: episodeNumber,
+                    preferBilingual: preferBilingual
+                )
+                guard !track.cues.isEmpty, !Task.isCancelled, !isTornDown, generation == autoMatchGeneration else {
+                    continue
+                }
+                guard activeSubtitle == nil else { return }
+                subtitleResults = collected
+                activeSubtitle = track
+                subtitleStatusText = "已自动加载\(picked.label)：\(track.title)"
+                if subtitleEnabled {
+                    store.showToast("已自动加载\(picked.label)")
+                }
+                return
+            } catch {
+                AppLog.failure(.subtitle, "自动匹配字幕下载(\(picked.result.title))", error)
+                continue
+            }
         }
     }
 
@@ -1851,6 +2369,10 @@ struct PlayerOverlayView: View {
         } else {
             parsed = DanmakuXMLParser.parse(data: data)
         }
+        guard !parsed.isEmpty else {
+            danmakuStatusText = "未能从该文件解析到有效弹幕"
+            return
+        }
         danmakuComments = parsed
         danmakuEnabled = true
         danmakuStatusText = "已从本地导入 \(parsed.count) 条弹幕"
@@ -1890,7 +2412,9 @@ struct PlayerOverlayView: View {
                 result: result,
                 config: subCred.config,
                 openSubtitlesAPIKey: subCred.openSubtitlesKey,
-                assrtAPIKey: subCred.assrtKey
+                assrtAPIKey: subCred.assrtKey,
+                episodeNumber: currentEpisodeNumberForMatch,
+                preferBilingual: store.settings.subtitle.preferBilingual
             )
             activeSubtitle = track
             subtitleEnabled = true
@@ -1912,6 +2436,10 @@ struct PlayerOverlayView: View {
         guard panel.runModal() == .OK, let url = panel.url,
               let data = try? Data(contentsOf: url) else { return }
         let cues = SubtitleParser.parse(data: data, fileExtension: url.pathExtension)
+        guard !cues.isEmpty else {
+            subtitleStatusText = "未能从该文件解析到有效字幕"
+            return
+        }
         activeSubtitle = SubtitleTrack(
             id: "local-\(UUID().uuidString)",
             title: url.lastPathComponent,
@@ -1929,12 +2457,16 @@ struct PlayerOverlayView: View {
 /// be handed to AVPictureInPictureController.
 private struct VideoSurfaceView: NSViewRepresentable {
     let player: AVPlayer
-    var onLayerReady: (AVPlayerLayer) -> Void = { _ in }
+    var onSurfaceReady: (AVPlayerLayer, NSWindow?) -> Void = { _, _ in }
 
     func makeNSView(context: Context) -> PlayerLayerHostView {
         let view = PlayerLayerHostView()
         view.playerLayer.player = player
-        DispatchQueue.main.async { onLayerReady(view.playerLayer) }
+        view.onWindowChange = { [weak view] window in
+            guard let view else { return }
+            onSurfaceReady(view.playerLayer, window)
+        }
+        DispatchQueue.main.async { onSurfaceReady(view.playerLayer, view.window) }
         return view
     }
 
@@ -1942,11 +2474,16 @@ private struct VideoSurfaceView: NSViewRepresentable {
         if nsView.playerLayer.player !== player {
             nsView.playerLayer.player = player
         }
+        nsView.onWindowChange = { [weak nsView] window in
+            guard let nsView else { return }
+            onSurfaceReady(nsView.playerLayer, window)
+        }
     }
 }
 
 private final class PlayerLayerHostView: NSView {
     let playerLayer = AVPlayerLayer()
+    var onWindowChange: ((NSWindow?) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1962,11 +2499,91 @@ private final class PlayerLayerHostView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onWindowChange?(window)
+    }
+
     override func layout() {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         playerLayer.frame = bounds
         CATransaction.commit()
+    }
+}
+
+/// Pure SwiftUI capsule slider for the player seek bar and volume control.
+/// Replaces native macOS 26 Liquid Glass `Slider` inside the translucent
+/// player overlay to eliminate blue focus/thumb ghosting artifacts.
+private struct PlayerCapsuleSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let fillColor: Color
+    var trackHeight: CGFloat = 4
+    var thumbSize: CGFloat = 12
+    var onEditingChanged: (Bool) -> Void = { _ in }
+
+    @State private var isDragging = false
+    @State private var isHovered = false
+
+    private var fraction: CGFloat {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0 else { return 0 }
+        return CGFloat(min(max((value - range.lowerBound) / span, 0), 1))
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            let activeThumb = isDragging ? thumbSize + 2 : (isHovered ? thumbSize + 1 : thumbSize)
+            let fillWidth = max(0, min(width, width * fraction))
+            let thumbX = max(activeThumb / 2, min(width - activeThumb / 2, fillWidth))
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.24))
+                    .frame(height: isHovered || isDragging ? trackHeight + 1.5 : trackHeight)
+
+                Capsule()
+                    .fill(fillColor)
+                    .frame(width: fillWidth, height: isHovered || isDragging ? trackHeight + 1.5 : trackHeight)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: activeThumb, height: activeThumb)
+                    .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                    .position(x: thumbX, y: geo.size.height / 2)
+            }
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isHovered = hovering
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        if !isDragging {
+                            isDragging = true
+                            onEditingChanged(true)
+                        }
+                        let ratio = Double(min(max(drag.location.x / width, 0), 1))
+                        value = range.lowerBound + ratio * (range.upperBound - range.lowerBound)
+                    }
+                    .onEnded { drag in
+                        let ratio = Double(min(max(drag.location.x / width, 0), 1))
+                        value = range.lowerBound + ratio * (range.upperBound - range.lowerBound)
+                        isDragging = false
+                        onEditingChanged(false)
+                    }
+            )
+            .onDisappear {
+                if isDragging {
+                    isDragging = false
+                    onEditingChanged(false)
+                }
+            }
+        }
     }
 }

@@ -14,11 +14,61 @@ struct TitleParserTests {
         #expect(parsed.cleanTitle.contains("流浪地球2"))
     }
 
+    @Test func `strips chinese release tags for poster lookup`() {
+        let parsed = TitleParser.parse("情圣 3 2025 SDR 杜比视界 高码率 DTS-HD MA")
+        #expect(parsed.year == 2025)
+        #expect(parsed.cleanTitle == "情圣 3")
+        let parsed2 = TitleParser.parse("生化危机：爆发夜 蓝光原盘 杜比视界")
+        #expect(parsed2.cleanTitle == "生化危机：爆发夜")
+    }
+
+    @Test func `extracts clean leading poster lookup candidates from noisy titles`() {
+        let c1 = TitleParser.posterSearchCandidates(
+            title: "生化危机：爆发夜 蓝光原盘 杜比全景声国英双音轨 112 9G",
+            subtitle: "生化危机：爆发夜 4K蓝光原盘REMUX HDR10 杜比全景声国英双音轨 【内封简繁英双语字幕】 112.9G",
+            episodeTitle: "Resident.Evil.2026.1080p.AMZN.WEB-DL.DDP5.1.H.265.mkv",
+            year: nil
+        )
+        #expect(c1.first?.query == "生化危机：爆发夜")
+        #expect(c1.contains { $0.query == "Resident Evil" && $0.year == 2026 })
+        #expect(c1.contains { $0.query == "生化危机" })
+
+        let c2 = TitleParser.posterSearchCandidates(
+            title: "情圣3\u{200E} SDR 杜比视界 高码率 DTS5 1+FALC2 0+ +HIFI 8Audios 中字 肖央/谭卓/乔杉",
+            subtitle: "情圣3\u{200E} (2025) 4K HDR SDR DV杜比视界 HQ高码率",
+            episodeTitle: "4K DV杜比视界 高码率.mkv",
+            year: 2025
+        )
+        #expect(c2.first?.query == "情圣3")
+        #expect(c2.first?.year == 2025)
+        #expect(c2.count == 1)
+
+        let c3 = TitleParser.posterSearchCandidates(
+            title: "土耳其剧/悬疑/动作/犯罪]",
+            subtitle: "[埃什夫·泰克]（2026）土耳其剧/悬疑/动作/犯罪]",
+            episodeTitle: "01.mp4",
+            year: 2026
+        )
+        #expect(c3.first?.query == "埃什夫·泰克")
+        #expect(c3.first?.year == 2026)
+    }
+
     @Test func `parses season and episode numbers`() {
         let parsed = TitleParser.parse("三体.S01E08.1080p.WEB-DL.mp4")
         #expect(parsed.season == 1)
         #expect(parsed.episode == 8)
         #expect(parsed.qualityTags.contains("1080P"))
+    }
+
+    @Test func `respects word boundaries when tagging quality tokens`() {
+        let dolbyAtmos = TitleParser.parse("沙丘 2021 杜比全景声 4K.MKV")
+        #expect(dolbyAtmos.qualityTags.contains("杜比"))
+        #expect(!dolbyAtmos.qualityTags.contains("全集"))
+
+        let dvdAdventure = TitleParser.parse("Adventure.of.Highlander.1999.DVDRip.avi")
+        #expect(!dvdAdventure.qualityTags.contains("杜比"))
+        #expect(!dvdAdventure.qualityTags.contains("高码"))
+        #expect(dvdAdventure.year == 1999)
     }
 
     @Test func `extracts quark share url and passcode`() {
@@ -72,6 +122,45 @@ struct MediaTextParsersTests {
         #expect(comments[1].mode == .top)
         #expect(comments[1].colorHex == 0xFF0000)
     }
+
+    @Test func `decodes GB18030 and BOM-less UTF-16 subtitles without mojibake`() {
+        let srt = "1\r\n00:00:01,000 --> 00:00:03,000\r\n中文字幕测试\r\n"
+        let gbEncoding = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+        if let gbData = srt.data(using: gbEncoding) {
+            let gbCues = SubtitleParser.parse(data: gbData, fileExtension: "srt")
+            #expect(gbCues.count == 1)
+            #expect(gbCues[0].text == "中文字幕测试")
+        }
+
+        // BOM-less UTF-16LE (common on Windows subtitle tools)
+        var utf16LEBytes: [UInt8] = []
+        for unit in srt.utf16 {
+            utf16LEBytes.append(UInt8(unit & 0xFF))
+            utf16LEBytes.append(UInt8(unit >> 8))
+        }
+        let utf16Cues = SubtitleParser.parse(data: Data(utf16LEBytes), fileExtension: "srt")
+        #expect(utf16Cues.count == 1)
+        #expect(utf16Cues[0].text == "中文字幕测试")
+    }
+
+    @Test func `merges overlapping bilingual ASS cues and skips vector drawings`() {
+        let ass = """
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,谎言的代价是什么
+        Dialogue: 0,0:00:01.20,0:00:05.20,English,,0,0,0,,What is the cost of lies?
+        Dialogue: 0,0:00:01.00,0:00:05.00,Draw,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100 0 100{\\p0}
+        """
+        let cues = SubtitleParser.parse(data: Data(ass.utf8), fileExtension: "ass")
+        #expect(cues.count == 2)
+        let track = SubtitleTrack(id: "t1", title: "双语", language: "双语", format: "ass", cues: cues, sourceName: "test")
+        let combined = track.activeText(at: 2.5)
+        #expect(combined == "谎言的代价是什么\nWhat is the cost of lies?")
+    }
 }
 
 @Suite("API Response Parsers")
@@ -116,6 +205,41 @@ struct APIParserTests {
         #expect(comments.count == 1)
         #expect(comments[0].timeSeconds == 8.25)
         #expect(comments[0].text == "好看")
+    }
+
+    @Test func `picks bilingual subtitle before chinese and matches episode`() {
+        let items = [
+            SubtitleSearchResult(id: "1", title: "Chernobyl.S01E01.eng", language: "English", format: "srt", downloadURL: nil, fileID: 1, sourceName: "OpenSubtitles", hearingImpaired: false),
+            SubtitleSearchResult(id: "2", title: "切尔诺贝利.S01E01.简体中文", language: "中文", format: "ass", downloadURL: nil, fileID: 2, sourceName: "射手网", hearingImpaired: false),
+            SubtitleSearchResult(id: "3", title: "切尔诺贝利.S01E01.中英双语", language: "双语", format: "ass", downloadURL: nil, fileID: 3, sourceName: "射手网", hearingImpaired: false),
+            SubtitleSearchResult(id: "4", title: "切尔诺贝利.S01E02.中英双语", language: "双语", format: "ass", downloadURL: nil, fileID: 4, sourceName: "射手网", hearingImpaired: false)
+        ]
+        let bilingual = SubtitleService.pickBestSubtitle(from: items, episodeNumber: 1, preferBilingual: true)
+        #expect(bilingual?.result.id == "3")
+        #expect(bilingual?.label == "中英双语字幕")
+
+        let zhOnly = SubtitleService.pickBestSubtitle(from: items, episodeNumber: 1, preferBilingual: false)
+        #expect(zhOnly?.result.id == "2")
+    }
+
+    @Test func `picks matching danmaku drama and episode`() throws {
+        let animes = [
+            DanmakuSearchAnime(id: 1, title: "核灾后的切尔诺贝利 (2019)【综艺】from 360", typeDescription: nil, imageURL: nil, episodes: [
+                DanmakuSearchEpisode(id: 101, title: "【qq】第1集")
+            ]),
+            DanmakuSearchAnime(id: 2, title: "切尔诺贝利 (2019)【电视剧】from 360", typeDescription: nil, imageURL: nil, episodes: [
+                DanmakuSearchEpisode(id: 201, title: "【qq】第1集"),
+                DanmakuSearchEpisode(id: 202, title: "【qq】第2集")
+            ])
+        ]
+        let anime = try #require(DanmakuService.pickBestAnime(from: animes, targetTitle: "切尔诺贝利", year: 2019, preferSeries: true))
+        #expect(anime.id == 2)
+        let ep = DanmakuService.pickBestEpisode(from: anime.episodes, episodeNumber: 2)
+        #expect(ep?.id == 202)
+        // Missing higher episode must not silently load episode 1
+        #expect(DanmakuService.pickBestEpisode(from: anime.episodes, episodeNumber: 9) == nil)
+        #expect(DanmakuService.episodeNumber(in: "Show_S01E08_2025.mkv") == 8)
+        #expect(DanmakuService.episodeNumber(in: "2025") == nil)
     }
 
     @Test func `extracts douban user id from url and cookie`() {
@@ -229,6 +353,47 @@ struct APIParserTests {
         #expect(merged.watchHistory.count == 1)
         #expect(merged.watchHistory[0].positionSeconds == 600)
         #expect(merged.settings.searchSources.count == 2)
+    }
+
+    @Test func `iCloud merge preserves Douban status progression and decodes future enums tolerantly`() throws {
+        let item = MediaItem(
+            id: "douban-12345",
+            title: "测试剧",
+            kind: .series,
+            overview: "",
+            genres: [],
+            qualityTags: [],
+            sourceLines: [],
+            paletteSeed: PaletteSeed.cinemaPresets[0]
+        )
+        var local = PersistedState()
+        local.doubanEntries = [DoubanEntry(item: item, status: .wish, markedDateText: "2026-01-01")]
+        var remote = PersistedState()
+        remote.doubanEntries = [DoubanEntry(item: item, status: .watched, userRating: 9.0, markedDateText: "2026-02-01")]
+
+        let merged = ICloudSyncService.merge(local: local, remote: remote)
+        #expect(merged.doubanEntries.count == 1)
+        #expect(merged.doubanEntries[0].status == .watched)
+        #expect(merged.doubanEntries[0].userRating == 9.0)
+
+        // Future unknown enum value in settings must not abort state decoding
+        let futureJSON = """
+        {
+          "settings": {
+            "appearance": "futureOLED",
+            "accentTheme": "futureGold"
+          },
+          "favorites": [
+            {"id": "corrupt-missing-title"},
+            {"id": "ok-1", "title": "正常影片"}
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(PersistedState.self, from: Data(futureJSON.utf8))
+        #expect(decoded.settings.appearance == .system)
+        #expect(decoded.settings.accentTheme == .warmOrange)
+        #expect(decoded.favorites.count == 1)
+        #expect(decoded.favorites[0].id == "ok-1")
     }
 
     @Test func `decodes older DanmakuConfig and SubtitleConfig defaulting to autoNoKey`() throws {
@@ -490,6 +655,8 @@ struct APIParserTests {
     @Test func `parses github release json and compares semver cleanly`() {
         #expect(UpdateChecker.isVersion("v1.5.0", newerThan: "1.4.0"))
         #expect(UpdateChecker.isVersion("1.4.1", newerThan: "1.4.0"))
+        #expect(UpdateChecker.isVersion("1.5.0", newerThan: "1.5.0-beta.1"))
+        #expect(!UpdateChecker.isVersion("1.5.0-beta.1", newerThan: "1.5.0"))
         #expect(!UpdateChecker.isVersion("v1.4.0", newerThan: "1.4.0"))
         #expect(!UpdateChecker.isVersion("1.3.9", newerThan: "1.4.0"))
 
@@ -686,9 +853,14 @@ struct SearchRankingTests {
     }
 
     @Test func `duplicate share URL and duplicate title year source merge`() {
-        let first = result(title: "三体", cleanTitle: "三体", shareURL: "https://pan.quark.cn/s/abc", year: 2023)
-        let sameLink = result(title: "三体 4K", cleanTitle: "三体", shareURL: "https://pan.quark.cn/s/abc", sourceName: "源B", year: 2023)
-        #expect(SearchAggregator.deduplicated([first, sameLink]).count == 1)
+        let first = result(title: "三体", cleanTitle: "三体", shareURL: "https://pan.quark.cn/s/abc/", qualityTags: ["4K"], year: 2023)
+        var sameLink = result(title: "三体 4K HDR", cleanTitle: "三体", shareURL: "https://pan.quark.cn/s/abc", sourceName: "源B", qualityTags: ["HDR"], year: 2023)
+        sameLink.passcode = "k9p2"
+        let merged = SearchAggregator.deduplicated([first, sameLink])
+        #expect(merged.count == 1)
+        #expect(merged[0].passcode == "k9p2")
+        #expect(merged[0].qualityTags.contains("4K"))
+        #expect(merged[0].qualityTags.contains("HDR"))
 
         let noLink = result(title: "三体", cleanTitle: "三体", year: 2023)
         let noLinkAgain = result(title: "三体", cleanTitle: "三体", year: 2023)

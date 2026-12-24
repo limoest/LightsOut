@@ -35,6 +35,12 @@ struct SourceEditorSheet: View {
     @State private var showAdvanced: Bool = false
     @State private var isTesting: Bool = false
     @State private var testResult: (ok: Bool, latencyMs: Int, message: String)?
+    @State private var sheetWidth: CGFloat = Self.initialSheetWidth()
+
+    private static func initialSheetWidth() -> CGFloat {
+        let host = NSApp.keyWindow?.sheetParent ?? NSApp.mainWindow ?? NSApp.keyWindow
+        return max(320, min(480, (host?.frame.width ?? 1024) - 64))
+    }
 
     /// 按当前表单拼出的认证串（保存与测速共用，避免两处逻辑漂移）。
     private var currentAuthToken: String {
@@ -100,6 +106,7 @@ struct SourceEditorSheet: View {
                 HStack(spacing: 8) {
                     TextField("源地址", text: $baseURL, prompt: Text("http:// 或 https://"))
                         .onChange(of: baseURL) { _, newValue in
+                            testResult = nil
                             guard source == nil else { return }
                             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") else { return }
@@ -111,7 +118,9 @@ struct SourceEditorSheet: View {
                     Button("粘贴") {
                         if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
                             baseURL = clip
-                            type = SearchSourceImporter.inferType(for: clip)
+                            if source == nil {
+                                type = SearchSourceImporter.inferType(for: clip)
+                            }
                             if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 name = SearchSourceImporter.inferName(for: clip)
                             }
@@ -237,7 +246,14 @@ struct SourceEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: max(320, min(480, ((NSApp.keyWindow ?? NSApp.mainWindow)?.frame.width ?? 1024) - 64)))
+        .frame(width: sheetWidth)
+        .onChange(of: type) { _, _ in testResult = nil }
+        .onChange(of: authMode) { _, _ in testResult = nil }
+        .onChange(of: username) { _, _ in testResult = nil }
+        .onChange(of: password) { _, _ in testResult = nil }
+        .onChange(of: bearerToken) { _, _ in testResult = nil }
+        .onChange(of: onlyQuark) { _, _ in testResult = nil }
+        .onChange(of: customChannels) { _, _ in testResult = nil }
         .onAppear {
             guard let source else { return }
             name = source.name
@@ -253,14 +269,11 @@ struct SourceEditorSheet: View {
                 authMode = .account
                 username = creds.username
                 password = creds.password
-            } else if rawAuth.contains(".") {
+            } else {
+                // Any non-`user:pass` token (JWT or opaque API key/bearer token) stays a Token
+                // so editing doesn't silently corrupt it into `admin:<token>`.
                 authMode = .token
                 bearerToken = rawAuth
-            } else {
-                // Legacy/mistaken plain password without username prefix
-                authMode = .account
-                username = "admin"
-                password = rawAuth
             }
             showAdvanced = !rawAuth.isEmpty || !source.customChannels.isEmpty
         }

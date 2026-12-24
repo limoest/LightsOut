@@ -9,19 +9,53 @@ private enum AppMotion {
     static let tab = Animation.easeInOut(duration: 0.24)
 }
 
+@MainActor
+final class LightsOutAppDelegate: NSObject, NSApplicationDelegate {
+    weak var store: AppStore?
+    var openMainWindow: (() -> Void)?
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // Flush pending debounced state even if the main Window was closed
+        // before ⌘Q (when ContentView's onReceive is already torn down).
+        store?.flushSaveImmediately()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let store, !urls.isEmpty else { return }
+        openMainWindow?()
+        NSApp.activate(ignoringOtherApps: true)
+        LocalVideoOpener.open(urls: urls, store: store)
+    }
+}
+
 @main
 struct LightsOutApp: App {
+    @NSApplicationDelegateAdaptor(LightsOutAppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @State private var store = AppStore()
-    /// Finder/Dock open events arrive one URL per call; coalesce a short
-    /// burst (multi-select "Open With") into one episode list.
+    /// Fallback burst coalescing for SwiftUI `.onOpenURL` events.
     @State private var pendingOpenURLs: [URL] = []
     @State private var pendingOpenTask: Task<Void, Never>?
 
     private var isPlaying: Bool { store.activePlayback != nil }
-    private var hasOverlay: Bool { store.isSearchPresented || store.selectedMediaDetail != nil }
-    /// Tab shortcuts are inert while playing or while a modal overlay is up,
-    /// so the page never changes underneath the search/detail card.
+    private var hasModalSheet: Bool {
+        store.isQuarkLoginPresented
+            || store.driveLoginProvider != nil
+            || store.isDoubanLoginPresented
+            || store.isOnboardingPresented
+            || store.isUpdateNotesPresented
+    }
+    private var hasOverlay: Bool {
+        store.isSearchPresented || store.selectedMediaDetail != nil || hasModalSheet
+    }
+    /// Tab shortcuts are inert while playing or while a modal overlay/sheet is up,
+    /// so the page never changes underneath the search/detail/login UI.
     private var tabSwitchDisabled: Bool { isPlaying || hasOverlay }
+
+    private func bringMainWindowToFront() {
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
     var body: some Scene {
         // Single Window scene (not WindowGroup): the whole app shares one
@@ -31,8 +65,11 @@ struct LightsOutApp: App {
             ContentView()
                 .environment(store)
                 .frame(minWidth: 840, minHeight: 600)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    store.flushSaveImmediately()
+                .onAppear {
+                    appDelegate.store = store
+                    appDelegate.openMainWindow = { [openWindow] in
+                        openWindow(id: "main")
+                    }
                 }
                 .onOpenURL { url in
                     handleOpenURL(url)
@@ -46,66 +83,99 @@ struct LightsOutApp: App {
                     Task { await store.checkForUpdates(silent: false) }
                 }
             }
+            CommandGroup(replacing: .appSettings) {
+                Button("设置…") {
+                    bringMainWindowToFront()
+                    withAnimation(AppMotion.tab) { store.selectedTab = .settings }
+                }
+                .keyboardShortcut(",", modifiers: .command)
+                .disabled(tabSwitchDisabled)
+            }
             CommandGroup(replacing: .newItem) {
+                Button("显示主窗口") {
+                    bringMainWindowToFront()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
+                Divider()
+
                 Button("搜索网盘资源") {
+                    bringMainWindowToFront()
                     withAnimation(AppMotion.overlay) {
                         store.isSearchPresented.toggle()
                     }
                 }
                 .keyboardShortcut("k", modifiers: .command)
-                .disabled(isPlaying || store.selectedMediaDetail != nil)
+                .disabled(isPlaying || store.selectedMediaDetail != nil || hasModalSheet)
 
                 Button("打开本地视频…") {
                     openLocalVideoFile()
                 }
                 .keyboardShortcut("o", modifiers: .command)
-                .disabled(isPlaying)
+                .disabled(isPlaying || hasModalSheet)
             }
             CommandGroup(after: .sidebar) {
-                Button("首页") { withAnimation(AppMotion.tab) { store.selectedTab = .home } }
-                    .keyboardShortcut("1", modifiers: .command)
-                    .disabled(tabSwitchDisabled)
-                Button("我的网盘") { withAnimation(AppMotion.tab) { store.selectedTab = .netdisk } }
-                    .keyboardShortcut("2", modifiers: .command)
-                    .disabled(tabSwitchDisabled)
-                Button("追剧") { withAnimation(AppMotion.tab) { store.selectedTab = .tracking } }
-                    .keyboardShortcut("3", modifiers: .command)
-                    .disabled(tabSwitchDisabled)
-                Button("我的") { withAnimation(AppMotion.tab) { store.selectedTab = .settings } }
-                    .keyboardShortcut("4", modifiers: .command)
-                    .disabled(tabSwitchDisabled)
-                Divider()
-                Button("设置") { withAnimation(AppMotion.tab) { store.selectedTab = .settings } }
-                    .keyboardShortcut(",", modifiers: .command)
-                    .disabled(tabSwitchDisabled)
+                Button("首页") {
+                    bringMainWindowToFront()
+                    withAnimation(AppMotion.tab) { store.selectedTab = .home }
+                }
+                .keyboardShortcut("1", modifiers: .command)
+                .disabled(tabSwitchDisabled)
+
+                Button("我的网盘") {
+                    bringMainWindowToFront()
+                    withAnimation(AppMotion.tab) { store.selectedTab = .netdisk }
+                }
+                .keyboardShortcut("2", modifiers: .command)
+                .disabled(tabSwitchDisabled)
+
+                Button("追剧") {
+                    bringMainWindowToFront()
+                    withAnimation(AppMotion.tab) { store.selectedTab = .tracking }
+                }
+                .keyboardShortcut("3", modifiers: .command)
+                .disabled(tabSwitchDisabled)
+
+                Button("我的") {
+                    bringMainWindowToFront()
+                    withAnimation(AppMotion.tab) { store.selectedTab = .settings }
+                }
+                .keyboardShortcut("4", modifiers: .command)
+                .disabled(tabSwitchDisabled)
             }
         }
     }
 
     @MainActor
     private func openLocalVideoFile() {
+        bringMainWindowToFront()
         let panel = NSOpenPanel()
         panel.title = "打开本地视频"
         panel.allowedContentTypes = [.movie, .video, .mpeg4Movie, .quickTimeMovie]
             + ["mkv", "webm", "avi", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg"]
                 .compactMap { UTType(filenameExtension: $0) }
         panel.allowsMultipleSelection = true
-        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        LocalVideoOpener.open(urls: panel.urls, store: store)
+        panel.begin { response in
+            guard response == .OK, !panel.urls.isEmpty else { return }
+            Task { @MainActor in
+                bringMainWindowToFront()
+                LocalVideoOpener.open(urls: panel.urls, store: store)
+            }
+        }
     }
 
-    /// Finder "Open With", Dock drops and double-clicks land here, one URL
-    /// per call. Buffer briefly so a multi-file open becomes one episode
-    /// list instead of each file replacing the previous playback.
+    /// Fallback coalescer if URLs arrive via SwiftUI `.onOpenURL` instead of
+    /// `NSApplicationDelegate.application(_:open:)`.
     @MainActor
     private func handleOpenURL(_ url: URL) {
         pendingOpenURLs.append(url)
         pendingOpenTask?.cancel()
         pendingOpenTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled else { return }
             let urls = pendingOpenURLs
             pendingOpenURLs = []
+            bringMainWindowToFront()
             LocalVideoOpener.open(urls: urls, store: store)
         }
     }

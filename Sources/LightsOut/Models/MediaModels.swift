@@ -158,6 +158,38 @@ struct MediaEpisode: Identifiable, Hashable, Codable, Sendable {
     var sizeBytes: Int64?
     var streamURL: String?
 
+    init(
+        id: String,
+        index: Int,
+        title: String,
+        durationSeconds: Double? = nil,
+        fileId: String? = nil,
+        shareFidToken: String? = nil,
+        sizeBytes: Int64? = nil,
+        streamURL: String? = nil
+    ) {
+        self.id = id
+        self.index = index
+        self.title = title
+        self.durationSeconds = durationSeconds
+        self.fileId = fileId
+        self.shareFidToken = shareFidToken
+        self.sizeBytes = sizeBytes
+        self.streamURL = streamURL
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        index = c.decodeLossy(Int.self, forKey: .index, default: 1)
+        title = c.decodeLossy(String.self, forKey: .title, default: "第 1 集")
+        durationSeconds = try? c.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        fileId = try? c.decodeIfPresent(String.self, forKey: .fileId)
+        shareFidToken = try? c.decodeIfPresent(String.self, forKey: .shareFidToken)
+        sizeBytes = try? c.decodeIfPresent(Int64.self, forKey: .sizeBytes)
+        streamURL = try? c.decodeIfPresent(String.self, forKey: .streamURL)
+    }
+
     var formattedSize: String? {
         guard let sizeBytes, sizeBytes > 0 else { return nil }
         return ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
@@ -178,6 +210,53 @@ struct MediaSourceLine: Identifiable, Hashable, Codable, Sendable {
     var sizeText: String?
     var updatedAtText: String?
     var episodes: [MediaEpisode]
+
+    init(
+        id: String,
+        title: String,
+        sourceName: String,
+        provider: CloudDriveProvider,
+        shareURL: String? = nil,
+        directPlayURL: String? = nil,
+        passcode: String? = nil,
+        sharePwdID: String? = nil,
+        shareStoken: String? = nil,
+        qualityTags: [String] = [],
+        sizeText: String? = nil,
+        updatedAtText: String? = nil,
+        episodes: [MediaEpisode] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.sourceName = sourceName
+        self.provider = provider
+        self.shareURL = shareURL
+        self.directPlayURL = directPlayURL
+        self.passcode = passcode
+        self.sharePwdID = sharePwdID
+        self.shareStoken = shareStoken
+        self.qualityTags = qualityTags
+        self.sizeText = sizeText
+        self.updatedAtText = updatedAtText
+        self.episodes = episodes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = c.decodeLossy(String.self, forKey: .title, default: "")
+        sourceName = c.decodeLossy(String.self, forKey: .sourceName, default: "网盘")
+        provider = c.decodeLossy(CloudDriveProvider.self, forKey: .provider, default: .other)
+        shareURL = try? c.decodeIfPresent(String.self, forKey: .shareURL)
+        directPlayURL = try? c.decodeIfPresent(String.self, forKey: .directPlayURL)
+        passcode = try? c.decodeIfPresent(String.self, forKey: .passcode)
+        sharePwdID = try? c.decodeIfPresent(String.self, forKey: .sharePwdID)
+        shareStoken = try? c.decodeIfPresent(String.self, forKey: .shareStoken)
+        qualityTags = c.decodeLossyArray(String.self, forKey: .qualityTags)
+        sizeText = try? c.decodeIfPresent(String.self, forKey: .sizeText)
+        updatedAtText = try? c.decodeIfPresent(String.self, forKey: .updatedAtText)
+        episodes = c.decodeLossyArray(MediaEpisode.self, forKey: .episodes)
+    }
 }
 
 struct PaletteSeed: Hashable, Codable, Sendable {
@@ -211,6 +290,59 @@ struct MediaItem: Identifiable, Hashable, Codable, Sendable {
     var sourceLines: [MediaSourceLine]
     var isDemo: Bool = false
     var paletteSeed: PaletteSeed
+
+    init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        year: Int? = nil,
+        kind: MediaKind = .movie,
+        rating: Double? = nil,
+        overview: String = "",
+        genres: [String] = [],
+        qualityTags: [String] = [],
+        posterURL: String? = nil,
+        backdropURL: String? = nil,
+        tmdbID: Int? = nil,
+        sourceLines: [MediaSourceLine] = [],
+        isDemo: Bool = false,
+        paletteSeed: PaletteSeed = PaletteSeed.cinemaPresets[0]
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.year = year
+        self.kind = kind
+        self.rating = rating
+        self.overview = overview
+        self.genres = genres
+        self.qualityTags = qualityTags
+        self.posterURL = posterURL
+        self.backdropURL = backdropURL
+        self.tmdbID = tmdbID
+        self.sourceLines = sourceLines
+        self.isDemo = isDemo
+        self.paletteSeed = paletteSeed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = c.decodeLossy(String.self, forKey: .title, default: "未命名")
+        subtitle = try? c.decodeIfPresent(String.self, forKey: .subtitle)
+        year = try? c.decodeIfPresent(Int.self, forKey: .year)
+        kind = c.decodeLossy(MediaKind.self, forKey: .kind, default: .movie)
+        rating = try? c.decodeIfPresent(Double.self, forKey: .rating)
+        overview = c.decodeLossy(String.self, forKey: .overview, default: "")
+        genres = c.decodeLossyArray(String.self, forKey: .genres)
+        qualityTags = c.decodeLossyArray(String.self, forKey: .qualityTags)
+        posterURL = try? c.decodeIfPresent(String.self, forKey: .posterURL)
+        backdropURL = try? c.decodeIfPresent(String.self, forKey: .backdropURL)
+        tmdbID = try? c.decodeIfPresent(Int.self, forKey: .tmdbID)
+        sourceLines = c.decodeLossyArray(MediaSourceLine.self, forKey: .sourceLines)
+        isDemo = c.decodeLossy(Bool.self, forKey: .isDemo, default: false)
+        paletteSeed = c.decodeLossy(PaletteSeed.self, forKey: .paletteSeed, default: PaletteSeed.cinemaPresets[0])
+    }
 
     var primaryProvider: CloudDriveProvider? {
         sourceLines.first?.provider
@@ -291,6 +423,38 @@ struct WatchRecord: Identifiable, Hashable, Codable, Sendable {
     var positionSeconds: Double
     var durationSeconds: Double
     var lastWatchedAt: Date
+
+    init(
+        id: String,
+        item: MediaItem,
+        episodeID: String? = nil,
+        episodeTitle: String? = nil,
+        sourceLineID: String? = nil,
+        positionSeconds: Double = 0,
+        durationSeconds: Double = 0,
+        lastWatchedAt: Date = Date()
+    ) {
+        self.id = id
+        self.item = item
+        self.episodeID = episodeID
+        self.episodeTitle = episodeTitle
+        self.sourceLineID = sourceLineID
+        self.positionSeconds = positionSeconds
+        self.durationSeconds = durationSeconds
+        self.lastWatchedAt = lastWatchedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        item = try c.decode(MediaItem.self, forKey: .item)
+        id = c.decodeLossy(String.self, forKey: .id, default: item.id)
+        episodeID = try? c.decodeIfPresent(String.self, forKey: .episodeID)
+        episodeTitle = try? c.decodeIfPresent(String.self, forKey: .episodeTitle)
+        sourceLineID = try? c.decodeIfPresent(String.self, forKey: .sourceLineID)
+        positionSeconds = c.decodeLossy(Double.self, forKey: .positionSeconds, default: 0)
+        durationSeconds = c.decodeLossy(Double.self, forKey: .durationSeconds, default: 0)
+        lastWatchedAt = c.decodeLossy(Date.self, forKey: .lastWatchedAt, default: .distantPast)
+    }
 
     var progress: Double {
         guard durationSeconds > 0 else { return 0 }
@@ -383,6 +547,65 @@ struct SubtitleTrack: Identifiable, Hashable, Sendable {
     var format: String
     var cues: [SubtitleCue]
     var sourceName: String
+    /// Running prefix maximum of `endSeconds` so overlapping cues (e.g. bilingual
+    /// ASS tracks with two simultaneous Dialogue lines) can be found in O(log n + k).
+    private let maxEndPrefix: [Double]
+
+    init(id: String, title: String, language: String, format: String, cues: [SubtitleCue], sourceName: String) {
+        self.id = id
+        self.title = title
+        self.language = language
+        self.format = format
+        self.cues = cues
+        self.sourceName = sourceName
+        var prefix: [Double] = []
+        prefix.reserveCapacity(cues.count)
+        var running = -Double.infinity
+        for cue in cues {
+            if cue.endSeconds > running { running = cue.endSeconds }
+            prefix.append(running)
+        }
+        self.maxEndPrefix = prefix
+    }
+
+    /// Returns all active cues covering `time` (joining overlapping bilingual lines
+    /// cleanly and deduplicating identical lines).
+    func activeText(at time: Double) -> String? {
+        guard !cues.isEmpty else { return nil }
+        // Binary search for the rightmost cue with startSeconds <= time.
+        var lo = 0
+        var hi = cues.count - 1
+        var right = -1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if cues[mid].startSeconds <= time {
+                right = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        guard right >= 0 else { return nil }
+
+        var matched: [SubtitleCue] = []
+        var idx = right
+        while idx >= 0, maxEndPrefix[idx] >= time {
+            let cue = cues[idx]
+            if cue.endSeconds >= time {
+                matched.append(cue)
+            }
+            idx -= 1
+        }
+        guard !matched.isEmpty else { return nil }
+        // Preserve original file order (top line first, e.g. Chinese above English).
+        matched.reverse()
+        var lines: [String] = []
+        var seen = Set<String>()
+        for cue in matched where seen.insert(cue.text).inserted {
+            lines.append(cue.text)
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
 }
 
 struct SubtitleSearchResult: Identifiable, Hashable, Sendable {

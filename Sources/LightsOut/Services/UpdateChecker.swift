@@ -32,8 +32,20 @@ nonisolated struct GitHubReleaseInfo: Sendable, Hashable, Identifiable {
     /// "2026-12-23T15:50:07Z" -> "2026年12月23日"; nil when unknown.
     var publishedDateText: String? {
         guard let publishedAtText else { return nil }
-        let parser = ISO8601DateFormatter()
-        guard let date = parser.date(from: publishedAtText) else { return nil }
+        guard let date = Self.parseISO8601Date(publishedAtText) else { return nil }
+        return Self.formatChineseDate(date)
+    }
+
+    private static func parseISO8601Date(_ raw: String) -> Date? {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = withFrac.date(from: raw) { return d }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: raw)
+    }
+
+    private static func formatChineseDate(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "yyyy年M月d日"
@@ -175,7 +187,8 @@ nonisolated struct UpdateChecker {
     }
 
     private func fetchDMGDownloadURL(forTag tag: String, currentVersion: String) async -> String? {
-        guard let url = URL(string: "https://github.com/\(repo)/releases/expanded_assets/\(tag)") else {
+        let encodedTag = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tag
+        guard let url = URL(string: "https://github.com/\(repo)/releases/expanded_assets/\(encodedTag)") else {
             return nil
         }
         var request = URLRequest(url: url)
@@ -283,14 +296,25 @@ nonisolated struct UpdateChecker {
     }
 
     static func isVersion(_ candidate: String, newerThan current: String) -> Bool {
-        let lhs = normalizeVersion(candidate).split(separator: ".").map { Int($0) ?? 0 }
-        let rhs = normalizeVersion(current).split(separator: ".").map { Int($0) ?? 0 }
+        let cleanCand = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"^[vV]"#, with: "", options: .regularExpression)
+        let cleanCurr = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"^[vV]"#, with: "", options: .regularExpression)
+        let candParts = cleanCand.split(separator: "-", maxSplits: 1)
+        let currParts = cleanCurr.split(separator: "-", maxSplits: 1)
+        let lhs = (candParts.first ?? "").split(separator: ".").map { Int($0) ?? 0 }
+        let rhs = (currParts.first ?? "").split(separator: ".").map { Int($0) ?? 0 }
         let count = max(lhs.count, rhs.count)
         for i in 0..<count {
             let l = i < lhs.count ? lhs[i] : 0
             let r = i < rhs.count ? rhs[i] : 0
             if l != r { return l > r }
         }
+        // Same numeric core: stable (no prerelease) > prerelease (e.g. 1.5.0 > 1.5.0-beta.1)
+        let candPre = candParts.count > 1 ? String(candParts[1]) : nil
+        let currPre = currParts.count > 1 ? String(currParts[1]) : nil
+        if candPre == nil && currPre != nil { return true }
+        if let c = candPre, let cur = currPre { return c.localizedStandardCompare(cur) == .orderedDescending }
         return false
     }
 }

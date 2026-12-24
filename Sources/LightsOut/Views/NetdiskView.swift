@@ -95,11 +95,21 @@ struct NetdiskView: View {
         .animation(.easeInOut(duration: 0.18), value: isGridView)
         .task(id: "\(store.hasQuarkCookie)-\(activeProvider.rawValue)") {
             refreshDriveLoginCache()
-            if activeProvider == .quark && store.hasQuarkCookie {
+            if !store.hasQuarkCookie {
+                breadcrumbs = [Breadcrumb(id: "0", name: "根目录")]
+                files = []
+                displayedFiles = []
+                searchText = ""
+                errorMessage = nil
+                isLoading = false
+            } else if activeProvider == .quark {
                 await loadDirectory(id: currentDirID)
             }
         }
         .onAppear {
+            refreshDriveLoginCache()
+        }
+        .onChange(of: store.secretsRevision) { _, _ in
             refreshDriveLoginCache()
         }
         .onChange(of: store.driveLoginProvider) { _, newValue in
@@ -328,7 +338,7 @@ struct NetdiskView: View {
                         TextField("搜索网盘文件…", text: $searchText)
                             .textFieldStyle(.plain)
                             .font(.system(size: 13))
-                            .frame(width: 170)
+                            .frame(minWidth: 110, idealWidth: 155, maxWidth: 170)
                             .onSubmit {
                                 Task { await performDriveSearch() }
                             }
@@ -351,21 +361,6 @@ struct NetdiskView: View {
                     .overlay(
                         Capsule().strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7)
                     )
-
-                    if !store.tempFileIDs.isEmpty {
-                        Button {
-                            Task { await cleanTempFiles() }
-                        } label: {
-                            Label(isCleaningTemp ? "清理中…" : "清理临时(\(store.tempFileIDs.count))", systemImage: "trash")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.orange)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Color.orange.opacity(0.12), in: .capsule)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isCleaningTemp)
-                    }
 
                     Menu {
                         ForEach(FileSort.allCases) { option in
@@ -390,7 +385,7 @@ struct NetdiskView: View {
                             if onlyVideo {
                                 Image(systemName: "film")
                                     .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(LightsOutTheme.accent)
+                                    .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                             }
                         }
                         .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
@@ -422,7 +417,13 @@ struct NetdiskView: View {
                     .help(isGridView ? "切换为列表视图" : "切换为网格视图")
 
                     Button {
-                        Task { await loadDirectory(id: currentDirID) }
+                        Task {
+                            if isSearching {
+                                await performDriveSearch()
+                            } else {
+                                await loadDirectory(id: currentDirID)
+                            }
+                        }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 14, weight: .medium))
@@ -432,33 +433,51 @@ struct NetdiskView: View {
                             .overlay(Circle().strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7))
                     }
                     .buttonStyle(.plain)
-                    .help("刷新当前目录")
+                    .help(isSearching ? "重新搜索" : "刷新当前目录")
                 }
                 .padding(.top, 46)
 
-                // Breadcrumbs
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(Array(breadcrumbs.enumerated()), id: \.element.id) { idx, crumb in
-                            if idx > 0 {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                // Breadcrumbs + optional temp-file cleanup button
+                HStack(spacing: 10) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(breadcrumbs.enumerated()), id: \.element.id) { idx, crumb in
+                                if idx > 0 {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                                }
+                                Button {
+                                    breadcrumbs = Array(breadcrumbs.prefix(idx + 1))
+                                    searchText = ""
+                                    Task { await loadDirectory(id: crumb.id) }
+                                } label: {
+                                    Text(crumb.name)
+                                        .font(.system(size: 12.5, weight: idx == breadcrumbs.count - 1 ? .semibold : .regular))
+                                        .foregroundStyle(idx == breadcrumbs.count - 1 ? LightsOutTheme.primaryText(for: scheme) : LightsOutTheme.secondaryText(for: scheme))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            Button {
-                                breadcrumbs = Array(breadcrumbs.prefix(idx + 1))
-                                searchText = ""
-                                Task { await loadDirectory(id: crumb.id) }
-                            } label: {
-                                Text(crumb.name)
-                                    .font(.system(size: 12.5, weight: idx == breadcrumbs.count - 1 ? .semibold : .regular))
-                                    .foregroundStyle(idx == breadcrumbs.count - 1 ? LightsOutTheme.primaryText(for: scheme) : LightsOutTheme.secondaryText(for: scheme))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
-                            }
-                            .buttonStyle(.plain)
                         }
+                    }
+
+                    if !store.tempFileIDs.isEmpty {
+                        Button {
+                            Task { await cleanTempFiles() }
+                        } label: {
+                            Label(isCleaningTemp ? "清理中…" : "清理临时(\(store.tempFileIDs.count))", systemImage: "trash")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5.5)
+                                .background(Color.orange.opacity(0.12), in: .capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .disabled(isCleaningTemp)
                     }
                 }
 
@@ -469,7 +488,7 @@ struct NetdiskView: View {
                         Spacer()
                         Button("重新登录") { store.isQuarkLoginPresented = true }
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(LightsOutTheme.accent)
+                            .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                             .buttonStyle(.plain)
                     }
                     .padding(12)
@@ -724,6 +743,9 @@ struct NetdiskView: View {
         let generation = loadGeneration
         isLoading = true
         errorMessage = nil
+        defer {
+            if generation == loadGeneration { isLoading = false }
+        }
         do {
             let loaded = try await QuarkClient.shared.listFiles(parentID: id, cookie: cookie)
             // A newer load/search superseded this one: drop the stale result.
@@ -731,9 +753,8 @@ struct NetdiskView: View {
             files = loaded
         } catch {
             guard generation == loadGeneration, !Task.isCancelled else { return }
-            errorMessage = error.localizedDescription
+            errorMessage = AppStore.friendlyErrorMessage(error.localizedDescription)
         }
-        isLoading = false
     }
 
     private func performDriveSearch() async {
@@ -747,15 +768,17 @@ struct NetdiskView: View {
         let generation = loadGeneration
         isLoading = true
         errorMessage = nil
+        defer {
+            if generation == loadGeneration { isLoading = false }
+        }
         do {
             let loaded = try await QuarkClient.shared.searchOwnFiles(keyword: kw, cookie: cookie)
             guard generation == loadGeneration, !Task.isCancelled else { return }
             files = loaded
         } catch {
             guard generation == loadGeneration, !Task.isCancelled else { return }
-            errorMessage = error.localizedDescription
+            errorMessage = AppStore.friendlyErrorMessage(error.localizedDescription)
         }
-        isLoading = false
     }
 
     private func playDriveFile(_ file: NetdiskFile) async {
@@ -823,7 +846,7 @@ struct NetdiskView: View {
                 )
             }
         } catch {
-            store.showToast(error.localizedDescription, isError: true)
+            store.showToast(AppStore.friendlyErrorMessage(error.localizedDescription), isError: true)
         }
     }
 
@@ -837,7 +860,7 @@ struct NetdiskView: View {
             store.showToast("已清理临时转存文件")
             await loadDirectory(id: currentDirID)
         } catch {
-            store.showToast("清理失败：\(error.localizedDescription)", isError: true)
+            store.showToast("清理失败：\(AppStore.friendlyErrorMessage(error.localizedDescription))", isError: true)
         }
     }
 }

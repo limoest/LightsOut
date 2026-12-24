@@ -4,48 +4,130 @@ enum SubtitleParser {
     static func parse(data: Data, fileExtension: String) -> [SubtitleCue] {
         let text = decodeText(data)
         let ext = fileExtension.lowercased()
-        if ext == "ass" || ext == "ssa" || text.contains("[Events]") {
+        if ext == "ass" || ext == "ssa" || text.range(of: "[events]", options: .caseInsensitive) != nil {
             return parseASS(text)
         }
         return parseSRTOrVTT(text)
     }
 
-    private static func decodeText(_ data: Data) -> String {
+    /// Decodes subtitle/danmaku text reliably across UTF-8, UTF-16 (with or
+    /// without BOM), GB18030/GBK, Big5, and Windows-1252. Checking BOMs and
+    /// NUL-byte cadence before `.utf8`/`.utf16` prevents GBK from being
+    /// mis-decoded as UTF-16 mojibake and BOM-less UTF-16 from being read as UTF-8.
+    static func decodeText(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        let bytes = [UInt8](data.prefix(4))
+        // 1. Explicit BOMs
+        if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF {
+            if let s = String(data: data.dropFirst(3), encoding: .utf8) {
+                return s.replacingOccurrences(of: "\u{FEFF}", with: "")
+            }
+        } else if bytes.count >= 2, bytes[0] == 0xFF, bytes[1] == 0xFE {
+            if let s = String(data: data.dropFirst(2), encoding: .utf16LittleEndian) {
+                return s.replacingOccurrences(of: "\u{FEFF}", with: "")
+            }
+        } else if bytes.count >= 2, bytes[0] == 0xFE, bytes[1] == 0xFF {
+            if let s = String(data: data.dropFirst(2), encoding: .utf16BigEndian) {
+                return s.replacingOccurrences(of: "\u{FEFF}", with: "")
+            }
+        }
+
+        // 2. BOM-less UTF-16 detection via NUL-byte cadence in first 256 bytes
+        let sample = [UInt8](data.prefix(256))
+        if sample.count >= 4 {
+            var evenNuls = 0
+            var oddNuls = 0
+            for i in stride(from: 0, to: sample.count - 1, by: 2) {
+                if sample[i] == 0 { evenNuls += 1 }
+                if sample[i + 1] == 0 { oddNuls += 1 }
+            }
+            let pairs = sample.count / 2
+            if oddNuls >= max(2, pairs / 4) && evenNuls < oddNuls / 2 {
+                if let s = String(data: data, encoding: .utf16LittleEndian) {
+                    return s.replacingOccurrences(of: "\u{FEFF}", with: "")
+                }
+            } else if evenNuls >= max(2, pairs / 4) && oddNuls < evenNuls / 2 {
+                if let s = String(data: data, encoding: .utf16BigEndian) {
+                    return s.replacingOccurrences(of: "\u{FEFF}", with: "")
+                }
+            }
+        }
+
+        // 3. Strict UTF-8 (validates multi-byte sequences; fails cleanly on GBK/Big5)
         if let utf8 = String(data: data, encoding: .utf8) {
             return utf8.replacingOccurrences(of: "\u{FEFF}", with: "")
         }
-        if let utf16 = String(data: data, encoding: .utf16) {
-            return utf16
+
+        // 4. Simplified Chinese GB18030 / GBK
+        let gbkEnc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        ))
+        if let gbk = String(data: data, encoding: gbkEnc) {
+            return gbk.replacingOccurrences(of: "\u{FEFF}", with: "")
         }
-        let gbkEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
-        if let gbk = String(data: data, encoding: gbkEncoding) {
-            return gbk
+
+        // 5. Traditional Chinese Big5 (HKSCS / standard)
+        for cfEnc in [CFStringEncodings.big5_HKSCS_1999, CFStringEncodings.big5] {
+            let big5Enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(cfEnc.rawValue)
+            ))
+            if let big5 = String(data: data, encoding: big5Enc) {
+                return big5.replacingOccurrences(of: "\u{FEFF}", with: "")
+            }
         }
-        return String(decoding: data, as: UTF8.self)
+
+        // 6. Western Windows-1252 / Latin-1 fallback before lossy UTF-8
+        if let cp1252 = String(data: data, encoding: .windowsCP1252) {
+            return cp1252.replacingOccurrences(of: "\u{FEFF}", with: "")
+        }
+        return String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\u{FEFF}", with: "")
     }
 
     static func parseSRTOrVTT(_ text: String) -> [SubtitleCue] {
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        let blocks = normalized.components(separatedBy: "\n\n")
+        let allLines = normalized.components(separatedBy: "\n")
+
+        // Group lines into blocks separated by blank OR whitespace-only lines
+        // (some SRT encoders emit `" \n"` between cues).
+        var blocks: [[String]] = []
+        var current: [String] = []
+        for line in allLines {
+            if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                if !current.isEmpty {
+                    blocks.append(current)
+                    current = []
+                }
+            } else {
+                current.append(line)
+            }
+        }
+        if !current.isEmpty { blocks.append(current) }
+
         var cues: [SubtitleCue] = []
         var nextID = 1
 
-        for rawBlock in blocks {
-            let lines = rawBlock.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        for lines in blocks {
             guard let timingIndex = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
             let timingLine = lines[timingIndex]
             let parts = timingLine.components(separatedBy: "-->")
             guard parts.count >= 2 else { continue }
 
+            let endToken = parts[1]
+                .components(separatedBy: .whitespaces)
+                .first(where: { !$0.isEmpty }) ?? parts[1]
             guard let start = parseTimestamp(parts[0]),
-                  let end = parseTimestamp(parts[1].components(separatedBy: " ").first(where: { !$0.isEmpty }) ?? parts[1]) else {
+                  let end = parseTimestamp(endToken) else {
                 continue
             }
 
             let bodyLines = lines[(timingIndex + 1)...]
-                .map { stripHTMLTags($0).trimmingCharacters(in: .whitespaces) }
+                .map {
+                    stripHTMLTags($0)
+                        .replacing(#/\{[^}]*\}/#, with: "")
+                        .trimmingCharacters(in: .whitespaces)
+                }
                 .filter { !$0.isEmpty }
             guard !bodyLines.isEmpty else { continue }
 
@@ -89,7 +171,7 @@ enum SubtitleParser {
             guard trimmed.lowercased().hasPrefix("dialogue:") else { continue }
             let payload = String(trimmed.dropFirst(9)).trimmingCharacters(in: .whitespaces)
 
-            let expectedCols = max(formatFields.count, 10)
+            let expectedCols = formatFields.isEmpty ? 10 : formatFields.count
             let fields = splitCommaPreservingLast(payload, maxParts: expectedCols)
             let startIdx = formatFields.firstIndex(of: "start") ?? 1
             let endIdx = formatFields.firstIndex(of: "end") ?? 2
@@ -99,7 +181,14 @@ enum SubtitleParser {
             guard let start = parseTimestamp(fields[startIdx]),
                   let end = parseTimestamp(fields[endIdx]) else { continue }
 
-            var body = fields[textIdx]
+            let rawText = fields[textIdx]
+            // Skip ASS vector drawing cues (`{\p1}...`, `{\p2}...`) so raw
+            // drawing coordinates (`m 0 0 l 100 0...`) never appear on video.
+            if rawText.firstMatch(of: #/\{[^}]*\\p[1-9]\d*[^}]*\}/#) != nil {
+                continue
+            }
+
+            var body = rawText
                 .replacing(#/\{[^}]*\}/#, with: "")
                 .replacingOccurrences(of: "\\N", with: "\n")
                 .replacingOccurrences(of: "\\n", with: "\n")
@@ -153,7 +242,7 @@ enum SubtitleParser {
 
 enum DanmakuXMLParser {
     static func parse(data: Data) -> [DanmakuComment] {
-        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        let text = SubtitleParser.decodeText(data)
         let pattern = #"<d\s+p="([^"]+)"[^>]*>(.*?)</d>"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
             return []
@@ -167,6 +256,8 @@ enum DanmakuXMLParser {
             let attrs = text[pRange].split(separator: ",")
             guard let time = attrs.first.flatMap({ Double($0) }) else { continue }
             let rawMode = attrs.count > 1 ? (Int(attrs[1]) ?? 1) : 1
+            // Mode 7/8/9 are Bilibili positioned/script/BAS JSON payloads, not plain text.
+            if rawMode >= 7 { continue }
             let mode = DanmakuMode(rawValue: rawMode) ?? .scroll
             let color: UInt32 = attrs.count > 3 ? (UInt32(attrs[3]) ?? 0xFFFFFF) : 0xFFFFFF
             let content = decodeXMLEntities(String(text[tRange])).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -184,11 +275,32 @@ enum DanmakuXMLParser {
     }
 
     private static func decodeXMLEntities(_ text: String) -> String {
-        text
+        var result = text
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&amp;", with: "&")
+        // Decode decimal (&#39;) and hex (&#x27;) numeric character references
+        if result.contains("&#") {
+            let regex = try? NSRegularExpression(pattern: #"&#(?:x([0-9A-Fa-f]+)|(\d+));"#)
+            if let regex {
+                let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result)).reversed()
+                for m in matches {
+                    guard let full = Range(m.range, in: result) else { continue }
+                    let codePoint: UInt32?
+                    if let hexRange = Range(m.range(at: 1), in: result) {
+                        codePoint = UInt32(result[hexRange], radix: 16)
+                    } else if let decRange = Range(m.range(at: 2), in: result) {
+                        codePoint = UInt32(result[decRange], radix: 10)
+                    } else {
+                        codePoint = nil
+                    }
+                    if let cp = codePoint, let scalar = UnicodeScalar(cp) {
+                        result.replaceSubrange(full, with: String(scalar))
+                    }
+                }
+            }
+        }
+        return result.replacingOccurrences(of: "&amp;", with: "&")
     }
 }

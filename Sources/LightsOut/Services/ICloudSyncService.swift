@@ -5,6 +5,21 @@ struct ICloudSyncEnvelope: Codable, Sendable {
     var updatedAt: Date
     var state: PersistedState
     var secrets: [String: String]?
+
+    init(schemaVersion: Int = 1, updatedAt: Date, state: PersistedState, secrets: [String: String]? = nil) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.state = state
+        self.secrets = secrets
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = c.decodeLossy(Int.self, forKey: .schemaVersion, default: 1)
+        updatedAt = c.decodeLossy(Date.self, forKey: .updatedAt, default: Date())
+        state = try c.decode(PersistedState.self, forKey: .state)
+        secrets = try? c.decodeIfPresent([String: String].self, forKey: .secrets)
+    }
 }
 
 struct ICloudBackupSummary: Sendable, Equatable {
@@ -25,6 +40,7 @@ enum ICloudSyncError: LocalizedError, Sendable {
     case backupNotFound
     case backupDownloading
     case decodeFailed
+    case readFailed(String)
     case writeFailed(String)
 
     var errorDescription: String? {
@@ -32,7 +48,8 @@ enum ICloudSyncError: LocalizedError, Sendable {
         case .iCloudDriveUnavailable: "未检测到 iCloud 云盘，请先在系统设置登录 iCloud 云盘，或手动指定同步文件夹"
         case .backupNotFound: "iCloud 云盘中还没有备份文件，请先点击「同步到 iCloud」"
         case .backupDownloading: "iCloud 备份文件正在从云端下载，请稍等几秒再试"
-        case .decodeFailed: "iCloud 备份文件无法读取或格式不兼容，为避免数据丢失已停止覆盖"
+        case .decodeFailed: "iCloud 备份文件格式不兼容或已损坏，为避免数据丢失已停止覆盖"
+        case let .readFailed(msg): "读取 iCloud 同步文件失败：\(msg)"
         case let .writeFailed(msg): "写入同步文件失败：\(msg)"
         }
     }
@@ -44,6 +61,62 @@ enum ICloudSyncError: LocalizedError, Sendable {
 nonisolated struct ICloudSyncService: Sendable {
     static let defaultFolderName = "关灯"
     static let stateFileName = "lightsout-sync.json"
+    /// Dedicated serial queue for blocking `NSFileCoordinator` / iCloud I/O so
+    /// Swift Concurrency's cooperative thread pool is never blocked.
+    private static let ioQueue = DispatchQueue(label: "app.lightsout.icloud-io", qos: .userInitiated)
+
+    private static func runIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            ioQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func peekAsync(config: ICloudSyncConfig) async throws -> ICloudBackupSummary {
+        try await Self.runIO { try self.peek(config: config) }
+    }
+
+    func pullIfPresentAsync(config: ICloudSyncConfig) async throws -> (envelope: ICloudSyncEnvelope?, folderURL: URL) {
+        try await Self.runIO {
+            guard let folder = Self.resolveFolder(customPath: config.customFolderPath) else {
+                throw ICloudSyncError.iCloudDriveUnavailable
+            }
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            } catch {
+                throw ICloudSyncError.writeFailed(error.localizedDescription)
+            }
+            let fileURL = folder.appendingPathComponent(Self.stateFileName)
+            let remote = try Self.readEnvelopeIfPresent(at: fileURL, waitSeconds: 8.0)
+            return (remote, folder)
+        }
+    }
+
+    func pullAsync(config: ICloudSyncConfig) async throws -> (remoteState: PersistedState, remoteSecrets: [String: String]?, updatedAt: Date) {
+        try await Self.runIO { try self.pull(config: config) }
+    }
+
+    func writeEnvelopeAsync(_ envelope: ICloudSyncEnvelope, toFolder folder: URL) async throws {
+        try await Self.runIO {
+            let fileURL = folder.appendingPathComponent(Self.stateFileName)
+            try Self.writeEnvelope(envelope, to: fileURL)
+        }
+    }
+
+    func pushAsync(
+        localState: PersistedState,
+        localSecrets: [String: String],
+        config: ICloudSyncConfig
+    ) async throws -> (syncedAt: Date, folderURL: URL, storedSecretCount: Int) {
+        try await Self.runIO {
+            try self.push(localState: localState, localSecrets: localSecrets, config: config)
+        }
+    }
 
     static var defaultICloudRoot: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -117,9 +190,7 @@ nonisolated struct ICloudSyncService: Sendable {
         if let remote {
             let mergeResult = Self.mergeWithSecretRemap(
                 local: localState,
-                remote: remote.state,
-                localSecrets: localSecrets,
-                remoteSecrets: remote.secrets ?? [:]
+                remote: remote.state
             )
             mergedState = mergeResult.state
 
@@ -191,8 +262,8 @@ nonisolated struct ICloudSyncService: Sendable {
         let fileURL = folder.appendingPathComponent(Self.stateFileName)
         let now = Date()
 
-        // Read existing backup (if present & valid) so we never erase cloud secrets by accident.
-        let existingRemote = try? Self.readEnvelopeIfPresent(at: fileURL, waitSeconds: 4.0)
+        // Read existing backup so we never erase cloud secrets on transient read/download failures.
+        let existingRemote = try Self.readEnvelopeIfPresent(at: fileURL, waitSeconds: 4.0)
         let cloudSecrets: [String: String]?
         if config.includeSecrets {
             let combined = Self.combineSecrets(
@@ -236,16 +307,10 @@ nonisolated struct ICloudSyncService: Sendable {
     }
 
     static func merge(local: PersistedState, remote: PersistedState) -> PersistedState {
-        mergeWithSecretRemap(local: local, remote: remote, localSecrets: [:], remoteSecrets: [:]).state
+        mergeWithSecretRemap(local: local, remote: remote).state
     }
 
-    private static func normalizedURLKey(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            .lowercased()
-    }
-
-    private static func combineSecrets(
+    static func combineSecrets(
         localSecrets: [String: String],
         remoteSecrets: [String: String],
         remap: [String: String]
@@ -261,6 +326,12 @@ nonisolated struct ICloudSyncService: Sendable {
             combined[k] = v
         }
         return combined
+    }
+
+    private static func normalizedURLKey(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
     }
 
     private static func mergeEndpoints(
@@ -298,9 +369,7 @@ nonisolated struct ICloudSyncService: Sendable {
 
     static func mergeWithSecretRemap(
         local: PersistedState,
-        remote: PersistedState,
-        localSecrets: [String: String],
-        remoteSecrets: [String: String]
+        remote: PersistedState
     ) -> (state: PersistedState, remoteToLocalSecretKey: [String: String]) {
         // 1. Watch history: newest `lastWatchedAt` wins per item ID
         var historyMap: [String: WatchRecord] = [:]
@@ -321,8 +390,17 @@ nonisolated struct ICloudSyncService: Sendable {
         var favSeen = Set<String>()
         let mergedFavorites = (local.favorites + remote.favorites).filter { favSeen.insert($0.id).inserted }
 
-        // 3. Douban entries: union keyed by item ID (watching > wish > watched)
-        let priority: (DoubanStatus) -> Int = { status in
+        // 3. Douban entries: prefer newer markedDateText first, then natural
+        //    viewing progression (watched > watching > wish) so finished titles
+        //    never regress back to watching/wish across Macs.
+        let progression: (DoubanStatus) -> Int = { status in
+            switch status {
+            case .watched: 3
+            case .watching: 2
+            case .wish: 1
+            }
+        }
+        let displayOrder: (DoubanStatus) -> Int = { status in
             switch status {
             case .watching: 3
             case .wish: 2
@@ -332,7 +410,11 @@ nonisolated struct ICloudSyncService: Sendable {
         var doubanMap: [String: DoubanEntry] = [:]
         for entry in remote.doubanEntries + local.doubanEntries {
             if let existing = doubanMap[entry.id] {
-                if priority(entry.status) >= priority(existing.status) {
+                let lhsDate = entry.markedDateText ?? ""
+                let rhsDate = existing.markedDateText ?? ""
+                if !lhsDate.isEmpty && !rhsDate.isEmpty && lhsDate != rhsDate {
+                    if lhsDate > rhsDate { doubanMap[entry.id] = entry }
+                } else if progression(entry.status) >= progression(existing.status) {
                     doubanMap[entry.id] = entry
                 }
             } else {
@@ -340,7 +422,7 @@ nonisolated struct ICloudSyncService: Sendable {
             }
         }
         let mergedDouban = Array(doubanMap.values).sorted { lhs, rhs in
-            if lhs.status != rhs.status { return priority(lhs.status) > priority(rhs.status) }
+            if lhs.status != rhs.status { return displayOrder(lhs.status) > displayOrder(rhs.status) }
             return (lhs.markedDateText ?? "") > (rhs.markedDateText ?? "")
         }
 
@@ -446,14 +528,25 @@ nonisolated struct ICloudSyncService: Sendable {
         case (nil, nil): mergedDoubanProfile = nil
         }
 
+        let mergedQuarkProfile: QuarkAccountProfile?
+        switch (local.quarkProfile, remote.quarkProfile) {
+        case let (l?, r?):
+            mergedQuarkProfile = l.lastVerifiedAt >= r.lastVerifiedAt ? l : r
+        case let (l?, nil): mergedQuarkProfile = l
+        case let (nil, r?): mergedQuarkProfile = r
+        case (nil, nil): mergedQuarkProfile = nil
+        }
+
         let state = PersistedState(
             settings: mergedSettings,
             favorites: mergedFavorites,
             watchHistory: Array(mergedHistory),
             doubanEntries: mergedDouban,
             doubanProfile: mergedDoubanProfile,
-            quarkProfile: local.quarkProfile ?? remote.quarkProfile,
-            tempFileIDs: Array(Set(local.tempFileIDs + remote.tempFileIDs))
+            quarkProfile: mergedQuarkProfile,
+            // Temp playback files are device-session artifacts; never resurrect
+            // deleted IDs from another Mac's older snapshot.
+            tempFileIDs: local.tempFileIDs
         )
         return (state, secretRemap)
     }
@@ -462,6 +555,7 @@ nonisolated struct ICloudSyncService: Sendable {
 
     private static func readEnvelopeIfPresent(at fileURL: URL, waitSeconds: TimeInterval) throws -> ICloudSyncEnvelope? {
         let fm = FileManager.default
+        var targetURL = fileURL
         let placeholderURL = fileURL.deletingLastPathComponent()
             .appendingPathComponent(".\(fileURL.lastPathComponent).icloud")
 
@@ -481,17 +575,26 @@ nonisolated struct ICloudSyncService: Sendable {
         }
 
         // Trigger download if file is currently evicted/dataless in iCloud Drive.
-        if let values = try? fileURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
+        // Clear cached URL resource values on every iteration so Foundation
+        // actually re-queries the filesystem instead of spinning on stale status.
+        targetURL.removeCachedResourceValue(forKey: .ubiquitousItemDownloadingStatusKey)
+        if let values = try? targetURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
            let status = values.ubiquitousItemDownloadingStatus,
            status != .current {
-            try? fm.startDownloadingUbiquitousItem(at: fileURL)
+            try? fm.startDownloadingUbiquitousItem(at: targetURL)
             let deadline = Date().addingTimeInterval(waitSeconds)
+            var downloaded = false
             while Date() < deadline {
-                if let updated = try? fileURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
+                targetURL.removeCachedResourceValue(forKey: .ubiquitousItemDownloadingStatusKey)
+                if let updated = try? targetURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
                    updated.ubiquitousItemDownloadingStatus == .current {
+                    downloaded = true
                     break
                 }
                 Thread.sleep(forTimeInterval: 0.25)
+            }
+            if !downloaded {
+                throw ICloudSyncError.backupDownloading
             }
         }
 
@@ -508,22 +611,37 @@ nonisolated struct ICloudSyncService: Sendable {
         }
 
         if let coordinatorError {
-            AppLog.failure(.sync, "iCloud 备份读取", coordinatorError)
-            throw ICloudSyncError.writeFailed(coordinatorError.localizedDescription)
+            AppLog.failure(.sync, "iCloud 备份读取协调", coordinatorError)
+            throw ICloudSyncError.readFailed(coordinatorError.localizedDescription)
         }
         if let readError {
             let nsErr = readError as NSError
             if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoSuchFileError {
                 return nil
             }
+            AppLog.failure(.sync, "iCloud 备份文件读取", readError)
+            throw ICloudSyncError.readFailed(readError.localizedDescription)
+        }
+        guard let readData else {
+            return nil
+        }
+
+        do {
+            return try JSONDecoder().decode(ICloudSyncEnvelope.self, from: readData)
+        } catch let defaultError {
+            // Fallback for ISO-8601 date-encoded backups (e.g. exported JSON).
+            let isoDecoder = JSONDecoder()
+            isoDecoder.dateDecodingStrategy = .iso8601
+            if let isoEnvelope = try? isoDecoder.decode(ICloudSyncEnvelope.self, from: readData) {
+                return isoEnvelope
+            }
+            AppLog.record(
+                .sync,
+                .error,
+                "iCloud 备份解码失败（\(readData.count) bytes），已停止覆盖云端备份：\(defaultError)"
+            )
             throw ICloudSyncError.decodeFailed
         }
-        guard let readData,
-              let envelope = try? JSONDecoder().decode(ICloudSyncEnvelope.self, from: readData) else {
-            AppLog.record(.sync, .error, "iCloud 备份解码失败，已停止覆盖云端备份")
-            throw ICloudSyncError.decodeFailed
-        }
-        return envelope
     }
 
     private static func writeEnvelope(_ envelope: ICloudSyncEnvelope, to fileURL: URL) throws {

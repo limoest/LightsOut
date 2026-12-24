@@ -10,29 +10,23 @@ struct ParsedMediaFilename: Sendable, Equatable {
 
 enum TitleParser {
     static func parse(_ raw: String) -> ParsedMediaFilename {
-        var working = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var working = stripInvisibleChars(raw).trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Strip common video extensions
-        let extRegex = #/\.(mkv|mp4|mov|avi|ts|m2ts|flv|wmv|webm|m4v|rmvb|iso)$/#
+        // Strip common video extensions (case-insensitive)
+        let extRegex = #/\.(mkv|mp4|mov|avi|ts|m2ts|flv|wmv|webm|m4v|rmvb|mpg|mpeg|iso)$/#.ignoresCase()
         working = working.replacing(extRegex, with: "")
 
-        // Extract quality/encoding tags before cleaning
-        let lower = working.lowercased()
+        // Extract quality/encoding tags before cleaning (use token boundaries
+        // on short English codes so words like Adventure / Highlander / 杜比全景声
+        // don't false-match as DV / 高码 / 全集).
         var tags: [String] = []
-        let tagMatchers: [(String, [String])] = [
-            ("4K", ["2160p", "4k", "uhd", "3840x2160"]),
-            ("原画", ["remux", "bluray", "blu-ray", "bdrip", "原盘", "原画"]),
-            ("杜比", ["dolby", "dovi", "dv", "atmos", "杜比"]),
-            ("HDR", ["hdr10+", "hdr10", "hdr", "hlg"]),
-            ("高码", ["hq", "high", "高码", "高帧", "60fps", "120fps"]),
-            ("1080P", ["1080p", "1080i", "fhd"]),
-            ("全集", ["全集", "完结", "complete", "全"])
-        ]
-        for (label, needles) in tagMatchers {
-            if needles.contains(where: { lower.contains($0) }) {
-                tags.append(label)
-            }
-        }
+        if working.firstMatch(of: #/(?:\b(?:2160p|4k|uhd|3840x2160)\b|4K)/#.ignoresCase()) != nil { tags.append("4K") }
+        if working.firstMatch(of: #/(?:\b(?:remux|blu-?ray|bdrip)\b|原盘|原画)/#.ignoresCase()) != nil { tags.append("原画") }
+        if working.firstMatch(of: #/(?:\b(?:dolby|dovi|dv|atmos)\b|杜比)/#.ignoresCase()) != nil { tags.append("杜比") }
+        if working.firstMatch(of: #/\b(?:hdr10\+?|hdr|hlg)\b/#.ignoresCase()) != nil { tags.append("HDR") }
+        if working.firstMatch(of: #/(?:\b(?:hq|60fps|120fps)\b|高码|高帧)/#.ignoresCase()) != nil { tags.append("高码") }
+        if working.firstMatch(of: #/\b(?:1080[pi]|fhd)\b/#.ignoresCase()) != nil { tags.append("1080P") }
+        if working.firstMatch(of: #/(?:全集|完结|全\s*\d+\s*[集话期]|\bcomplete\b)/#.ignoresCase()) != nil { tags.append("全集") }
 
         // Extract year (1900-2035)
         var year: Int?
@@ -52,18 +46,17 @@ enum TitleParser {
             episode = Int(ep.1)
         }
 
-        // Strip bracketed promo prefixes/suffixes and technical suffixes
-        var clean = working
-        clean = clean.replacing(#/【[^】]*】|\[[^\]]*\]/#, with: " ")
-        clean = clean.replacing(#/\b(2160p|1080p|1080i|720p|4K|UHD|FHD|HD|HDR10\+?|HDR|HLG|DoVi|DV|BluRay|Blu-Ray|REMUX|WEB-?DL|WEBRip|x264|x265|HEVC|H\.?264|H\.?265|AAC|AC3|DTS|DDP5\.1|Atmos|TrueHD|60fps|120fps|HQ|FLAC)\b/#.ignoresCase(), with: " ")
-        clean = clean.replacing(#/[Ss]\d{1,2}[Ee]\d{1,3}|第\s*\d{1,3}\s*[集话期]/#, with: " ")
-        clean = clean.replacing(#/[._]+/#, with: " ")
-        if let y = year {
-            clean = clean.replacing("\(y)", with: " ")
+        // Cut at the first release/quality/audio/subtitle marker so trailing
+        // noise ("蓝光原盘 杜比全景声 国英双音轨 112.9G", "DTS5.1+HIFI...")
+        // never pollutes the title or poster lookup query.
+        var clean = extractLeadingTitle(working)
+        if clean.isEmpty {
+            clean = working
+                .replacing(#/【[^】]*】|\[[^\]]*\]/#, with: " ")
+                .replacing(#/[._]+/#, with: " ")
+                .replacing(#/\s{2,}/#, with: " ")
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—·&+/")))
         }
-        clean = clean.replacing(#/\(\s*\)|（\s*）/#, with: " ")
-        clean = clean.replacing(#/\s{2,}/#, with: " ").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—·")))
-
         if clean.isEmpty {
             clean = working
         }
@@ -75,6 +68,157 @@ enum TitleParser {
             episode: episode,
             qualityTags: Array(tags.prefix(4))
         )
+    }
+
+    /// Removes zero-width and bidi control marks (e.g. U+200E LRM) that
+    /// frequently sneak into scraped PanSou titles.
+    static func stripInvisibleChars(_ text: String) -> String {
+        text.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            if (0x200B...0x200F).contains(v) { return false }
+            if (0x202A...0x202E).contains(v) { return false }
+            if (0x2060...0x206F).contains(v) { return false }
+            if v == 0xFEFF { return false }
+            return true
+        }.map(String.init).joined()
+    }
+
+    /// Takes the leading title portion before the first release, quality,
+    /// audio, subtitle, size, year, or episode token.
+    static func extractLeadingTitle(_ raw: String) -> String {
+        var s = stripInvisibleChars(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip file extension first
+        s = s.replacing(#/\.(mkv|mp4|mov|avi|ts|m2ts|flv|wmv|webm|m4v|rmvb|mpg|mpeg|iso)$/#.ignoresCase(), with: "")
+        // Drop leading bracket tags ONLY when they look like promo/tech tags
+        // (e.g. 【4K】, [1080p], [HDR]), keeping real names like [埃什夫·泰克].
+        while let m = s.firstMatch(of: #/^(?:【([^】]+)】|\[([^\]]+)\])\s*/#) {
+            let inner = String(m.1 ?? m.2 ?? "")
+            if isLikelyTagToken(inner) {
+                s = String(s[m.range.upperBound...])
+            } else {
+                break
+            }
+        }
+        // Unwrap a leading bracketed real title: "[埃什夫·泰克]（2026）..." -> "埃什夫·泰克"
+        if let m = s.firstMatch(of: #/^(?:【([^】]+)】|\[([^\]]+)\])/#) {
+            let inner = String(m.1 ?? m.2 ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty && !isLikelyTagToken(inner) {
+                return sanitizeTitleCandidate(inner)
+            }
+        }
+        // Normalize separators before scanning markers
+        s = s.replacing(#/[._]+/#, with: " ")
+        // Stop at the first noisy release marker (Chinese or English/tech)
+        let stopPattern = #/(?:^|[\s\-\(\[（【&+/])(?:蓝光原盘|蓝光|原盘|原画|杜比视界|杜比全景声|杜比|高码率|高码|高帧率|高帧|国英双音轨|国英双语音轨|国英双|国粤双|双音轨|双语音轨|音轨|特效字幕|中英字幕|简繁|双语|中字|内封|内嵌|外挂|国语|粤语|未删减|加长版|导演剪辑版|修复版|抢先版|典藏版|珍藏版|全集|完结|共\s*\d+\s*[集话期GB]?|\d+(?:\.\d+)?\s*[GT]B?\b|(?:2160|1080|720|480)[pi]\b|4K\b|UHD\b|FHD\b|SDR\b|HDR10\+?\b|HDR\b|HLG\b|DoVi\b|DV\b|REMUX\b|Blu-?Ray\b|BDRip\b|BRRip\b|DVDRip\b|HDTV\b|WEB-?DL\b|WEBRip\b|x26[45]\b|HEVC\b|H\s*26[45]\b|DTS\b|DDP\b|DD\s*5\b|AAC\b|AC3\b|FLAC\b|FALC\b|LPCM\b|Atmos\b|TrueHD\b|HIFI\b|\d+Audios\b|HQ\b|60fps\b|120fps\b|AMZN\b|DSNP\b|ATVP\b|NF\b|iTunes\b|[Ss]\d{1,2}[Ee]\d{1,3}\b|第\s*\d{1,3}\s*[集话期]|(?:19\d{2}|20[0-3]\d)(?:$|[\s\-\)\]）】]))/#.ignoresCase()
+        if let m = s.firstMatch(of: stopPattern) {
+            if m.range.lowerBound == s.startIndex {
+                return ""
+            }
+            s = String(s[..<m.range.lowerBound])
+        }
+        return sanitizeTitleCandidate(s)
+    }
+
+    /// Ordered, deduplicated lookup candidates for poster/metadata scraping.
+    /// Prioritizes the clean leading title, handles bracketed real names in
+    /// subtitles (when the main title is just genre tags like "土耳其剧/悬疑"),
+    /// and falls back to the episode filename (e.g. "Resident.Evil.2026...").
+    static func posterSearchCandidates(
+        title: String,
+        subtitle: String? = nil,
+        episodeTitle: String? = nil,
+        year: Int? = nil
+    ) -> [(query: String, year: Int?)] {
+        var result: [(query: String, year: Int?)] = []
+        var seen = Set<String>()
+
+        func add(_ raw: String?, candidateYear: Int?) {
+            guard let raw else { return }
+            let cleaned = sanitizeTitleCandidate(raw)
+            guard isUsableQuery(cleaned) else { return }
+            let key = cleaned.lowercased()
+            guard seen.insert(key).inserted else { return }
+            result.append((cleaned, candidateYear))
+        }
+
+        let titleYear = year ?? parseYear(from: title)
+        let subYear = year ?? subtitle.flatMap(parseYear(from:))
+        let epYear = year ?? episodeTitle.flatMap(parseYear(from:))
+
+        let titleIsGenreLike = looksLikeGenreTags(title)
+        let subtitleBracketTitle = subtitle.flatMap(extractBracketedRealTitle)
+
+        // If the main title is obviously genre tags (e.g. "土耳其剧/悬疑/动作/犯罪]"),
+        // put the subtitle's real bracketed title first.
+        if titleIsGenreLike, let bracket = subtitleBracketTitle {
+            add(bracket, candidateYear: subYear ?? titleYear)
+        }
+
+        let mainLead = extractLeadingTitle(title)
+        add(mainLead, candidateYear: titleYear)
+
+        if let bracket = subtitleBracketTitle {
+            add(bracket, candidateYear: subYear ?? titleYear)
+        }
+
+        if let subtitle, subtitle != title {
+            let subLead = extractLeadingTitle(subtitle)
+            add(subLead, candidateYear: subYear ?? titleYear)
+        }
+
+        if let episodeTitle {
+            let epLead = extractLeadingTitle(episodeTitle)
+            add(epLead, candidateYear: epYear ?? titleYear)
+        }
+
+        // Last-resort short name before a colon ("生化危机：爆发夜" -> "生化危机")
+        if let colonMatch = mainLead.firstMatch(of: #/[：:]/#) {
+            let prefix = String(mainLead[..<colonMatch.range.lowerBound])
+            add(prefix, candidateYear: titleYear)
+        }
+
+        return result
+    }
+
+    private static func parseYear(from text: String) -> Int? {
+        let s = stripInvisibleChars(text)
+        guard let m = s.firstMatch(of: #/(?:^|[\s._\-\(\[（【])(19\d{2}|20[0-3]\d)(?:$|[\s._\-\)\]）】])/#) else {
+            return nil
+        }
+        return Int(m.1)
+    }
+
+    private static func extractBracketedRealTitle(_ raw: String) -> String? {
+        let s = stripInvisibleChars(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let m = s.firstMatch(of: #/^(?:【([^】]+)】|\[([^\]]+)\])/#) else { return nil }
+        let inner = sanitizeTitleCandidate(String(m.1 ?? m.2 ?? ""))
+        guard !inner.isEmpty, !isLikelyTagToken(inner), !looksLikeGenreTags(inner) else { return nil }
+        return inner
+    }
+
+    private static func isLikelyTagToken(_ token: String) -> Bool {
+        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return true }
+        return t.wholeMatch(of: #/(?:4K|2160p|1080[pi]|720p|HDR10\+?|HDR|SDR|DV|REMUX|HEVC|HQ|BD|国语|粤语|双语|中字|全集|完结|更至[^\]】\s]+|合集|更新[^\]】\s]+|无水印|未删减|19\d{2}|20[0-3]\d|\s|[-._+])*/#.ignoresCase()) != nil
+    }
+
+    private static func looksLikeGenreTags(_ raw: String) -> Bool {
+        let s = stripInvisibleChars(raw)
+        let slashes = s.filter { $0 == "/" }.count
+        return slashes >= 2
+    }
+
+    private static func isUsableQuery(_ s: String) -> Bool {
+        guard s.count >= 2 else { return false }
+        guard !looksLikeGenreTags(s) else { return false }
+        // Reject purely numeric filenames like "01"
+        return s.rangeOfCharacter(from: .letters) != nil
+    }
+
+    private static func sanitizeTitleCandidate(_ text: String) -> String {
+        stripInvisibleChars(text)
+            .replacing(#/\s{2,}/#, with: " ")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—·&+/：:([{（【] 】）})")))
     }
 
     static func extractQuarkShare(from text: String) -> (pwdID: String, passcode: String?, normalizedURL: String)? {
@@ -89,7 +233,7 @@ enum TitleParser {
         }
         let pwdID = String(text[idRange])
         var passcode: String?
-        if let pwdMatch = text.firstMatch(of: #/(?:提取码|密码|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})/#.ignoresCase()) {
+        if let pwdMatch = text.firstMatch(of: #/(?:提取码|密码|(?:^|[^A-Za-z0-9])(?:pwd|code))\s*[:：=]?\s*([A-Za-z0-9]{4,8})(?:$|[^A-Za-z0-9])/#.ignoresCase()) {
             passcode = String(pwdMatch.1)
         }
         return (pwdID, passcode, "https://pan.quark.cn/s/\(pwdID)")

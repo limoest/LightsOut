@@ -67,39 +67,27 @@ enum AppLog {
 
     // MARK: - Sanitizing
 
+    private static let sanitizeRules: [(regex: NSRegularExpression, template: String)] = [
+        (#"(https?://[^\s?#]+)[?#][^\s]*"#, "$1?…"),
+        (#"(?i)\b(token|cookie|secret|password|passwd|api[_-]?key|app[_-]?secret|authorization|auth)\b\s*[:=]\s*[^\s,;]+"#, "$1=***"),
+        (#"(?i)\bBearer\s+[A-Za-z0-9._\-]+"#, "Bearer ***"),
+        (#"\b([A-Za-z0-9_\-]{6})[A-Za-z0-9_\-]{26,}\b"#, "$1…***")
+    ].compactMap { pattern, template in
+        (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
+    }
+
     /// Strip URL query/fragment and mask credential-looking values.
     /// Applied on write and again on export (defense in depth).
     static func sanitized(_ text: String) -> String {
         var result = text
-
-        // URLs: keep scheme + host + path, drop ?query and #fragment
-        // (share links carry passcodes in the query).
-        result = replace(in: result, pattern: #"(https?://[^\s?#]+)[?#][^\s]*"#, template: "$1?…")
-
-        // key=value / key: value for credential-ish keys.
-        result = replace(
-            in: result,
-            pattern: #"(?i)\b(token|cookie|secret|password|passwd|api[_-]?key|app[_-]?secret|authorization|auth)\b\s*[:=]\s*[^\s,;]+"#,
-            template: "$1=***"
-        )
-
-        // Bearer tokens.
-        result = replace(in: result, pattern: #"(?i)\bBearer\s+[A-Za-z0-9._\-]+"#, template: "Bearer ***")
-
-        // Long opaque blobs (hex / base64-ish, 32+ chars) — keys and
-        // session ids. Keep a short prefix so records stay correlatable.
-        result = replace(in: result, pattern: #"\b([A-Za-z0-9_\-]{6})[A-Za-z0-9_\-]{26,}\b"#, template: "$1…***")
-
+        for rule in sanitizeRules {
+            result = rule.regex.stringByReplacingMatches(
+                in: result,
+                range: NSRange(result.startIndex..., in: result),
+                withTemplate: rule.template
+            )
+        }
         return result
-    }
-
-    private static func replace(in text: String, pattern: String, template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
-        return regex.stringByReplacingMatches(
-            in: text,
-            range: NSRange(text.startIndex..., in: text),
-            withTemplate: template
-        )
     }
 
     // MARK: - Export
@@ -224,7 +212,8 @@ private final class DiagnosticLogFile: @unchecked Sendable {
         }
         files = logFiles()
         var total = totalBytesLocked(files)
-        while total > maxTotalBytes, let oldest = files.first {
+        // Never delete the only remaining (today's active) log file.
+        while total > maxTotalBytes, files.count > 1, let oldest = files.first {
             let size = Self.fileSize(oldest)
             try? FileManager.default.removeItem(at: oldest)
             total -= size

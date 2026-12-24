@@ -26,17 +26,15 @@ struct FloatingGlassBar: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background {
-                // Adjustable high-contrast frost backing so text stays crisp over busy posters
-                Capsule()
-                    .fill(
-                        (scheme == .dark
-                            ? Color(red: 0.08, green: 0.09, blue: 0.13)
-                            : Color.white
-                        ).opacity(min(max(glassOpacity, 0), 1) * (scheme == .dark ? 0.88 : 0.94))
-                    )
-            }
-            .glassEffect(.regular.interactive(), in: .capsule)
+            .glassEffect(
+                .regular.tint(
+                    (scheme == .dark
+                        ? Color(red: 0.08, green: 0.09, blue: 0.13)
+                        : Color.white
+                    ).opacity(min(max(glassOpacity, 0), 1) * (scheme == .dark ? 0.56 : 0.62))
+                ),
+                in: .capsule
+            )
             .overlay(
                 Capsule()
                     .strokeBorder(

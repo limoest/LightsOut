@@ -8,7 +8,7 @@ struct SubtitleOverlayView: View {
 
     var body: some View {
         GeometryReader { geo in
-            if let cue = activeCue {
+            if let text = activeText {
                 // Scale with window height (reference 800pt), clamped so
                 // small windows stay readable and fullscreen isn't huge.
                 let scaled = config.fontSize * geo.size.height / 800
@@ -21,7 +21,7 @@ struct SubtitleOverlayView: View {
                     // Remembered style: weight, outline strength, pill
                     // opacity and bottom offset all come from config.
                     let outline = min(max(config.outlineStrength, 0), 2)
-                    Text(cue.text)
+                    Text(text)
                         .font(.system(size: fontSize, weight: config.isBold ? .semibold : .regular))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
@@ -49,29 +49,16 @@ struct SubtitleOverlayView: View {
                         // user's remembered nudge on top of the base.
                         .padding(.bottom, max(12, (controlsVisible ? 150 : 48) + config.bottomOffset))
                 }
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .bottom)
                 .animation(.easeInOut(duration: 0.25), value: controlsVisible)
             }
         }
         .allowsHitTesting(false)
     }
 
-    private var activeCue: SubtitleCue? {
-        guard let cues = track?.cues, !cues.isEmpty else { return nil }
-        let t = currentTime + config.offsetSeconds
-        // Binary search for efficiency on large subtitle files
-        var lo = 0
-        var hi = cues.count - 1
-        while lo <= hi {
-            let mid = (lo + hi) / 2
-            let cue = cues[mid]
-            if t < cue.startSeconds {
-                hi = mid - 1
-            } else if t > cue.endSeconds {
-                lo = mid + 1
-            } else {
-                return cue
-            }
-        }
-        return nil
+    /// Supports overlapping cues (e.g. bilingual ASS files that emit separate
+    /// Dialogue lines for Chinese and English at the same timestamp).
+    private var activeText: String? {
+        track?.activeText(at: currentTime + config.offsetSeconds)
     }
 }

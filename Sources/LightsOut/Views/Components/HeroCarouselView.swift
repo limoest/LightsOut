@@ -15,9 +15,14 @@ struct HeroCarouselView: View {
     @State private var currentIndex: Int = 0
     @State private var isHovered: Bool = false
 
+    private var safeIndex: Int {
+        guard !items.isEmpty else { return 0 }
+        return currentIndex % items.count
+    }
+
     private var currentItem: MediaItem? {
         guard !items.isEmpty else { return nil }
-        return items[currentIndex % items.count]
+        return items[safeIndex]
     }
 
     var body: some View {
@@ -103,7 +108,6 @@ struct HeroCarouselView: View {
                     }
                     .id("hero-badges-\(item.id)")
                     .transition(.opacity)
-                    .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: item.id)
 
                     // Title + bilingual original title for foreign films/shows
                     VStack(alignment: .leading, spacing: 4) {
@@ -128,7 +132,6 @@ struct HeroCarouselView: View {
                     }
                     .id("hero-title-\(item.id)")
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
-                    .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: item.id)
 
                     // Overview
                     Text(item.overview)
@@ -139,7 +142,6 @@ struct HeroCarouselView: View {
                         .frame(maxWidth: 560, alignment: .leading)
                         .id("hero-desc-\(item.id)")
                         .transition(.opacity)
-                        .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: item.id)
 
                     // Action row
                     HStack(spacing: 12) {
@@ -172,7 +174,8 @@ struct HeroCarouselView: View {
                             .foregroundStyle(heroPrimaryText)
                             .padding(.horizontal, 18)
                             .padding(.vertical, 11)
-                            .glassEffect(.regular.interactive(), in: .capsule)
+                            .glassEffect(.regular.tint(Color.black.opacity(0.24)).interactive(), in: .capsule)
+                            .environment(\.colorScheme, .dark)
                         }
                         .buttonStyle(.plain)
 
@@ -183,7 +186,8 @@ struct HeroCarouselView: View {
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(heroPrimaryText)
                                 .frame(width: 40, height: 40)
-                                .glassEffect(.regular.interactive(), in: .circle)
+                                .glassEffect(.regular.tint(Color.black.opacity(0.24)).interactive(), in: .circle)
+                                .environment(\.colorScheme, .dark)
                         }
                         .buttonStyle(.plain)
                         .help("搜索或粘贴网盘分享链接")
@@ -192,11 +196,10 @@ struct HeroCarouselView: View {
                     .padding(.top, 4)
                     .id("hero-actions-\(item.id)")
                     .transition(.opacity)
-                    .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: item.id)
 
                     // Carousel selector dots
                     if items.count > 1 {
-                        HStack(spacing: 7) {
+                        HStack(spacing: 2) {
                             ForEach(items.indices, id: \.self) { idx in
                                 Button {
                                     withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp) {
@@ -205,24 +208,25 @@ struct HeroCarouselView: View {
                                 } label: {
                                     Capsule()
                                         .fill(
-                                            idx == currentIndex
+                                            idx == safeIndex
                                                 ? LightsOutTheme.accent
                                                 : heroSecondaryText.opacity(0.35)
                                         )
-                                        .frame(width: idx == currentIndex ? 24 : 7, height: 7)
+                                        .frame(width: idx == safeIndex ? 24 : 7, height: 7)
                                         .frame(minWidth: 24, minHeight: 24)
                                         .contentShape(.rect)
                                 }
                                 .buttonStyle(.plain)
                                 .help("第 \(idx + 1) 张")
                                 .accessibilityLabel("精选第 \(idx + 1) 张，共 \(items.count) 张")
-                                .accessibilityAddTraits(idx == currentIndex ? .isSelected : [])
+                                .accessibilityAddTraits(idx == safeIndex ? .isSelected : [])
                             }
                         }
-                        .animation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp, value: currentIndex)
+                        .animation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp, value: safeIndex)
                         .padding(.top, 6)
                     }
                 }
+                .animation(reduceMotion ? .easeInOut(duration: 0.25) : LightsOutMotion.cinemaFade, value: item.id)
                 .padding(.horizontal, 36)
                 .padding(.bottom, 42)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -234,6 +238,9 @@ struct HeroCarouselView: View {
         .clipped()
         .onHover { hovering in
             isHovered = hovering
+        }
+        .onChange(of: items.map(\.id)) { _, _ in
+            currentIndex = 0
         }
         // Restarting the task on isActive flips re-arms the 6.5s timer
         // from the current slide, so resuming never jumps a slide.

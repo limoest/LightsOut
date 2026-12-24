@@ -60,9 +60,11 @@ enum KeychainStore {
         do {
             try fm.moveItem(at: url, to: destination)
         } catch {
-            try? fm.copyItem(at: url, to: destination)
+            if (try? fm.copyItem(at: url, to: destination)) != nil {
+                try? fm.removeItem(at: url)
+            }
         }
-        AppLog.general.error("Preserved undecodable secrets file as \(destination.lastPathComponent, privacy: .public)")
+        AppLog.record(.general, .error, "无法解码的密钥文件已保留为 \(destination.lastPathComponent)")
     }
 
     /// Caller must hold `store.lock`.
@@ -112,15 +114,23 @@ enum KeychainStore {
         // secrets are never briefly readable with default permissions.
         let temp = dir.appendingPathComponent("secrets.json.tmp-\(UUID().uuidString)")
         guard fm.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-            AppLog.general.error("Failed to save local secrets: could not create temp file")
+            AppLog.record(.general, .error, "保存本地密钥失败：无法创建临时文件")
             return
         }
         do {
-            // Keep the previous good version as .bak before replacing.
+            // Atomically update .bak before swapping the primary file so a
+            // crash mid-write never leaves us without a backup.
             if fm.fileExists(atPath: file.path), decodeDict(at: file) != nil {
-                try? fm.removeItem(at: backup)
-                try? fm.copyItem(at: file, to: backup)
-                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+                let bakTemp = dir.appendingPathComponent("secrets.json.bak.tmp-\(UUID().uuidString)")
+                if (try? fm.copyItem(at: file, to: bakTemp)) != nil {
+                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bakTemp.path)
+                    if fm.fileExists(atPath: backup.path) {
+                        _ = try? fm.replaceItemAt(backup, withItemAt: bakTemp)
+                    } else {
+                        try? fm.moveItem(at: bakTemp, to: backup)
+                    }
+                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+                }
             }
             if fm.fileExists(atPath: file.path) {
                 _ = try fm.replaceItemAt(file, withItemAt: temp)
@@ -136,7 +146,7 @@ enum KeychainStore {
             store.cached = dict
         } catch {
             try? fm.removeItem(at: temp)
-            AppLog.general.error("Failed to save local secrets: \(error.localizedDescription, privacy: .public)")
+            AppLog.failure(.general, "保存本地密钥", error)
         }
     }
 
@@ -184,13 +194,22 @@ enum KeychainStore {
     }
 
     static func saveRaw(_ value: String, forKey rawKey: String) {
+        batchUpdate([rawKey: value])
+    }
+
+    /// Applies multiple key updates/removals (empty string = remove) in one
+    /// atomic write instead of churning `.bak` across sequential saves.
+    static func batchUpdate(_ updates: [String: String]) {
+        guard !updates.isEmpty else { return }
         store.lock.lock()
         defer { store.lock.unlock() }
         var all = readAllLocked()
-        if value.isEmpty {
-            all.removeValue(forKey: rawKey)
-        } else {
-            all[rawKey] = value
+        for (k, v) in updates {
+            if v.isEmpty {
+                all.removeValue(forKey: k)
+            } else {
+                all[k] = v
+            }
         }
         writeAllLocked(all)
     }

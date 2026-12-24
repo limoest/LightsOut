@@ -24,24 +24,33 @@ enum DoubanError: LocalizedError, Sendable {
 /// 2) Desktop HTML fallback (`movie.douban.com/people/{id}/{wish|do|collect}`)
 /// Cookies are only stored in local user-only secrets.json (0600) and never sent anywhere except douban.com.
 nonisolated struct DoubanService {
+    private static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
     private let session: URLSession
     private static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     private static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 
-    init() {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
-        self.session = URLSession(configuration: config)
+    init(session: URLSession = DoubanService.sharedSession) {
+        self.session = session
     }
 
     static func extractUserID(from input: String) -> String? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let match = trimmed.firstMatch(of: #/people/([A-Za-z0-9._-]+)/#) {
-            return String(match.1)
+        if let match = trimmed.firstMatch(of: #/people/([A-Za-z0-9._-]+)(?:[/?#]|$)/#) {
+            let candidate = String(match.1)
+            if candidate != "." && candidate != ".." { return candidate }
         }
         if let match = trimmed.firstMatch(of: #/^[A-Za-z0-9._-]{3,40}$/#) {
-            return String(match.0)
+            let candidate = String(match.0)
+            if candidate != "." && candidate != ".." && !candidate.contains("..") { return candidate }
         }
         return nil
     }
@@ -142,6 +151,7 @@ nonisolated struct DoubanService {
         var emptyStreak = 0
 
         while start < maxItems {
+            try Task.checkCancellation()
             do {
                 let page = try await fetchRexxarPage(
                     userID: userID,
@@ -159,23 +169,29 @@ nonisolated struct DoubanService {
                 }
                 emptyStreak = 0
                 collected.append(contentsOf: page.entries)
-                // Douban Rexxar slices by raw 50-item windows and strips unavailable/unlisted subjects inside each window;
-                // always advance by pageSize (50) to avoid overlapping windows and duplicate entries.
                 start += pageSize
                 if start >= page.total || page.total == 0 {
                     break
                 }
-                try? await Task.sleep(for: .milliseconds(120))
+                try await Task.sleep(for: .milliseconds(120))
             } catch let err as DoubanError {
                 if case .authExpired = err { throw err }
                 if case .verificationRequired = err { throw err }
+                // If we already fetched earlier pages, abort the sync rather than
+                // returning a truncated list that would erase local entries.
+                if start > 0 { throw err }
                 break
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                if start > 0 { throw DoubanError.networkFailure(error.localizedDescription) }
                 break
             }
         }
 
-        if !usedRexxar || collected.isEmpty {
+        // Only fall back to desktop HTML if Rexxar itself failed — never when
+        // Rexxar succeeded and legitimately returned 0 items (e.g. empty "在看").
+        if !usedRexxar {
             let htmlEntries = try await fetchDesktopHTML(userID: userID, cookie: cookie, status: status)
             if !htmlEntries.isEmpty {
                 collected = htmlEntries
@@ -201,13 +217,36 @@ nonisolated struct DoubanService {
             req.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
 
-        let (data, response) = try await session.data(for: req)
-        if let http = response as? HTTPURLResponse {
-            if http.statusCode == 401 { throw DoubanError.authExpired }
-            if http.statusCode == 403 { throw DoubanError.verificationRequired }
-            if http.statusCode >= 400 { throw DoubanError.networkFailure("HTTP \(http.statusCode)") }
+        var lastError: Error = DoubanError.networkFailure("未知错误")
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                try await Task.sleep(for: .milliseconds(attempt == 1 ? 500 : 1500))
+            }
+            let (data, response) = try await session.data(for: req)
+            if let http = response as? HTTPURLResponse {
+                if http.statusCode == 401 { throw DoubanError.authExpired }
+                if http.statusCode == 403 || http.statusCode == 418 { throw DoubanError.verificationRequired }
+                if http.statusCode == 429 || http.statusCode >= 500 {
+                    lastError = DoubanError.networkFailure("HTTP \(http.statusCode)")
+                    if attempt < 2 { continue }
+                    throw lastError
+                }
+                if http.statusCode >= 400 {
+                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let msg = (json["msg"] as? String)?.lowercased(),
+                       msg.contains("invalid_credencial") || msg.contains("invalid_credential") || msg.contains("need_login") {
+                        throw DoubanError.authExpired
+                    }
+                    throw DoubanError.networkFailure("HTTP \(http.statusCode)")
+                }
+            }
+            if let text = String(data: data.prefix(512), encoding: .utf8),
+               text.contains("sec.douban.com") || text.contains("有异常请求从你的 IP 发出") {
+                throw DoubanError.verificationRequired
+            }
+            return Self.parseRexxarInterestsJSON(data: data, fallbackStatus: status)
         }
-        return Self.parseRexxarInterestsJSON(data: data, fallbackStatus: status)
+        throw lastError
     }
 
     static func parseRexxarInterestsJSON(data: Data, status: DoubanStatus) -> (entries: [DoubanEntry], total: Int) {
@@ -227,9 +266,15 @@ nonisolated struct DoubanService {
             guard let subject = entry["subject"] as? [String: Any],
                   let title = subject["title"] as? String,
                   !title.isEmpty else { continue }
-            let rawID = (subject["id"] as? String) ?? "\(idx)"
-            let yearStr = (subject["year"] as? String) ?? ""
-            let year = Int(yearStr.prefix(4))
+            let rawID = (subject["id"] as? String)
+                ?? (subject["id"] as? Int).map(String.init)
+                ?? StableID.stableID(prefix: "sub", value: title)
+            let year: Int?
+            if let yInt = subject["year"] as? Int, yInt > 1900 {
+                year = yInt
+            } else {
+                year = ((subject["year"] as? String) ?? "").prefix(4).nonEmptyInt
+            }
             let typeStr = (subject["type"] as? String) ?? "movie"
             let kind: MediaKind = typeStr == "tv" ? .series : .movie
 
@@ -313,8 +358,12 @@ nonisolated struct DoubanService {
         }
         let (data, response) = try await session.data(for: req)
         if let http = response as? HTTPURLResponse {
-            if http.statusCode == 403 { throw DoubanError.verificationRequired }
+            if http.statusCode == 401 { throw DoubanError.authExpired }
+            if http.statusCode == 403 || http.statusCode == 418 { throw DoubanError.verificationRequired }
             if http.statusCode >= 400 { throw DoubanError.networkFailure("HTTP \(http.statusCode)") }
+        }
+        if let finalHost = response.url?.host?.lowercased(), finalHost.contains("accounts.douban.com") {
+            throw DoubanError.authExpired
         }
         let html = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
         if html.contains("sec.douban.com") || html.contains("有异常请求从你的 IP 发出") {
@@ -370,7 +419,7 @@ nonisolated struct DoubanService {
         req.setValue("https://m.douban.com/movie/", forHTTPHeaderField: "Referer")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await session.data(for: req),
-              (response as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true else {
+              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else {
             return []
         }
         return Self.parseHotCollectionJSON(data: data, isTV: isTV)
@@ -384,9 +433,15 @@ nonisolated struct DoubanService {
 
         return list.compactMap { dict in
             guard let title = dict["title"] as? String, !title.isEmpty else { return nil }
-            let rawID = (dict["id"] as? String) ?? title
-            let yearStr = (dict["year"] as? String) ?? ""
-            let year = Int(yearStr.prefix(4))
+            let rawID = (dict["id"] as? String)
+                ?? (dict["id"] as? Int).map(String.init)
+                ?? title
+            let year: Int?
+            if let yInt = dict["year"] as? Int, yInt > 1900 {
+                year = yInt
+            } else {
+                year = ((dict["year"] as? String) ?? "").prefix(4).nonEmptyInt
+            }
 
             var rating: Double?
             if let ratingObj = dict["rating"] as? [String: Any],
@@ -403,7 +458,7 @@ nonisolated struct DoubanService {
 
             let cardSubtitle = (dict["card_subtitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let info = (dict["info"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let desc = (dict["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let desc = ((dict["description"] as? String) ?? (dict["comment"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
             let originalTitleRaw = (dict["original_title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let originalTitle = (originalTitleRaw?.isEmpty == false) ? originalTitleRaw : nil
             let overview = [desc, cardSubtitle ?? info]
@@ -434,8 +489,7 @@ nonisolated struct DoubanService {
 
     /// Extracts the numeric Douban subject ID from `douban-<id>` or `douban-hot-(movie|tv)-<id>`.
     static func extractSubjectID(from itemID: String) -> String? {
-        guard itemID.hasPrefix("douban-"),
-              let match = itemID.firstMatch(of: #/(\d+)$/#) else {
+        guard let match = itemID.wholeMatch(of: #/douban-(?:hot-(?:movie|tv)-)?(\d+)/#) else {
             return nil
         }
         return String(match.1)
@@ -460,11 +514,20 @@ nonisolated struct DoubanService {
                 req.setValue(resolvedCookie, forHTTPHeaderField: "Cookie")
             }
             guard let (data, response) = try? await session.data(for: req),
-                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
+                  let http = response as? HTTPURLResponse else {
+                continue
+            }
+            // Stop immediately on rate-limit / anti-bot instead of hammering the second endpoint.
+            if http.statusCode == 403 || http.statusCode == 418 || http.statusCode == 429 {
+                return nil
+            }
+            guard (200..<300).contains(http.statusCode),
                   let detail = Self.parseSubjectDetailJSON(data: data, fallbackID: id) else {
                 continue
             }
-            await DoubanDetailCache.shared.set(detail, for: id)
+            if detail.intro != nil {
+                await DoubanDetailCache.shared.set(detail, for: id)
+            }
             return detail
         }
         return nil
@@ -472,7 +535,8 @@ nonisolated struct DoubanService {
 
     static func parseSubjectDetailJSON(data: Data, fallbackID: String) -> DoubanSubjectDetail? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              json["title"] != nil else {
+              let titleStr = json["title"] as? String,
+              !titleStr.isEmpty else {
             return nil
         }
         let sid = (json["id"] as? String) ?? fallbackID
@@ -516,7 +580,10 @@ nonisolated struct DoubanService {
         if !cookie.isEmpty {
             req.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
-        let (data, _) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            return (nil, nil)
+        }
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let name = (json["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let rawAvatar = (json["avatar"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -527,11 +594,19 @@ nonisolated struct DoubanService {
     }
 
     private static func decodeHTML(_ str: String) -> String {
-        str.replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&quot;", with: "\"")
+        str.replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+}
+
+private extension Substring {
+    var nonEmptyInt: Int? {
+        Int(self)
     }
 }
 
@@ -548,12 +623,21 @@ nonisolated struct DoubanSubjectDetail: Sendable, Hashable {
 private actor DoubanDetailCache {
     static let shared = DoubanDetailCache()
     private var storage: [String: DoubanSubjectDetail] = [:]
+    private var order: [String] = []
+    private let maxEntries = 200
 
     func get(_ id: String) -> DoubanSubjectDetail? {
         storage[id]
     }
 
     func set(_ detail: DoubanSubjectDetail, for id: String) {
+        if storage[id] == nil {
+            order.append(id)
+        }
         storage[id] = detail
+        while order.count > maxEntries {
+            let oldest = order.removeFirst()
+            storage.removeValue(forKey: oldest)
+        }
     }
 }

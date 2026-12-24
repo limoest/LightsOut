@@ -6,18 +6,19 @@ struct QuarkLoginSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
-    @State private var webView = WKWebView(frame: .zero)
+    @State private var webView: WKWebView?
     @State private var isChecking: Bool = false
     @State private var statusMessage: String = "请在下方页面扫码或登录你的夸克网盘账号，完成后点击右上角「完成登录」。"
     @State private var savedSessionExpired: Bool = false
     @State private var showManualCookie: Bool = false
     @State private var manualCookieText: String = ""
+    @State private var sheetSize: CGSize = Self.initialSheetSize()
 
-    /// 相对主窗口尺寸：大窗口 900×640，小窗口留 64 边距不溢出。
-    private var sheetSize: CGSize {
-        let window = NSApp.keyWindow ?? NSApp.mainWindow
-        let w = window?.frame.width ?? 1024
-        let h = window?.frame.height ?? 800
+    /// 相对宿主主窗口尺寸（一次性计算，避免打开后 keyWindow 变成 Sheet 自身导致每次输入都在缩小）。
+    private static func initialSheetSize() -> CGSize {
+        let host = NSApp.keyWindow?.sheetParent ?? NSApp.mainWindow ?? NSApp.keyWindow
+        let w = host?.frame.width ?? 1024
+        let h = host?.frame.height ?? 800
         return CGSize(width: max(320, min(900, w - 64)), height: max(320, min(640, h - 64)))
     }
 
@@ -59,7 +60,7 @@ struct QuarkLoginSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(LightsOutTheme.accent)
-                .disabled(isChecking)
+                .disabled(isChecking || webView == nil)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
@@ -98,39 +99,57 @@ struct QuarkLoginSheet: View {
 
             Divider()
 
-            QuarkWebViewContainer(webView: webView)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let webView {
+                QuarkWebViewContainer(webView: webView)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .frame(width: sheetSize.width, height: sheetSize.height)
-        .onAppear {
-            Task { await prepareAndLoadLoginPage() }
+        .task {
+            await prepareAndLoadLoginPage()
         }
     }
 
-    /// 本地已没有保存的夸克登录态（例如刚退出登录）时，先清掉 WebKit 里
-    /// quark.cn 的 Cookie 与站点数据，再打开登录页，避免退出后重新打开
-    /// 仍是已登录状态、把旧 Cookie 又提取回来。
+    /// 打开即加载页面，不被慢校验阻塞；本地无凭证或旧凭证已失效时先清 WebKit 数据再重载，
+    /// 避免旧失效 Cookie 留在 WebView 里反复被提取。
     private func prepareAndLoadLoginPage() async {
-        // 已保存登录态先真实校验一次：失效就明确提醒重新登录，
-        // 而不是等播放/转存时才报错。校验通过则顺手刷新账号信息。
-        if store.hasQuarkCookie, let saved = store.quarkCookie, !saved.isEmpty {
+        let hadSaved = store.hasQuarkCookie
+        let savedCookie = store.quarkCookie
+
+        if !hadSaved {
+            await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: "quark.cn")
+        }
+        guard !Task.isCancelled else { return }
+
+        let wv = webView ?? WKWebView(frame: .zero)
+        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        if webView == nil { webView = wv }
+        if let url = URL(string: "https://pan.quark.cn/") {
+            wv.load(URLRequest(url: url))
+        }
+
+        if hadSaved, let saved = savedCookie, !saved.isEmpty {
             if let profile = try? await QuarkClient.shared.verifyAccount(cookie: saved) {
+                guard !Task.isCancelled else { return }
                 store.quarkProfile = profile
                 statusMessage = "当前已登录「\(profile.nickname)」，如需换账号可在下方重新登录。"
             } else {
+                guard !Task.isCancelled else { return }
                 savedSessionExpired = true
+                await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: "quark.cn")
+                guard !Task.isCancelled else { return }
+                if let url = URL(string: "https://pan.quark.cn/") {
+                    wv.load(URLRequest(url: url))
+                }
             }
-        }
-        if !store.hasQuarkCookie {
-            await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: "quark.cn")
-        }
-        if let url = URL(string: "https://pan.quark.cn/") {
-            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-            webView.load(URLRequest(url: url))
         }
     }
 
     private func extractAndVerifyCookie() async {
+        guard let webView else { return }
         isChecking = true
         let storeCookies = await withCheckedContinuation { continuation in
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in

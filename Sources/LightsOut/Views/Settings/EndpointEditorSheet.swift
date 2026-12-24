@@ -22,6 +22,7 @@ struct EndpointEditorSheet: View {
     let onSave: (CustomEndpointConfig, String, String, String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
 
     @State private var name: String = ""
     @State private var baseURL: String = ""
@@ -31,6 +32,12 @@ struct EndpointEditorSheet: View {
     @State private var appSecret: String = ""
     @State private var showAdvanced: Bool = false
     @State private var selectedPresetID: String?
+    @State private var sheetWidth: CGFloat = Self.initialSheetWidth()
+
+    private static func initialSheetWidth() -> CGFloat {
+        let host = NSApp.keyWindow?.sheetParent ?? NSApp.mainWindow ?? NSApp.keyWindow
+        return max(320, min(480, (host?.frame.width ?? 1024) - 64))
+    }
 
     /// True for a remote http:// address (not localhost / LAN): API keys
     /// would travel in plaintext. Warning only — saving stays allowed.
@@ -165,7 +172,7 @@ struct EndpointEditorSheet: View {
                                 HStack(spacing: 8) {
                                     Image(systemName: isSelected ? "checkmark.circle.fill" : "plus.circle")
                                         .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(isSelected ? LightsOutTheme.accent : .secondary)
+                                        .foregroundStyle(isSelected ? LightsOutTheme.accentText(for: scheme) : .secondary)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(preset.title)
                                             .font(.system(size: 12.5, weight: .semibold))
@@ -191,7 +198,7 @@ struct EndpointEditorSheet: View {
                                         Image(systemName: "arrow.up.right")
                                             .font(.system(size: 9.5, weight: .bold))
                                     }
-                                    .foregroundStyle(LightsOutTheme.accent)
+                                    .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                                     .padding(.horizontal, 8)
                                     .frame(height: 22)
                                     .background(LightsOutTheme.accent.opacity(0.12), in: .capsule)
@@ -274,6 +281,9 @@ struct EndpointEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollDisabled(true)
+            .scrollContentBackground(.hidden)
+            .fixedSize(horizontal: false, vertical: true)
 
             HStack {
                 Spacer()
@@ -301,7 +311,7 @@ struct EndpointEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: max(320, min(480, ((NSApp.keyWindow ?? NSApp.mainWindow)?.frame.width ?? 1024) - 64)))
+        .frame(width: sheetWidth)
         .onAppear {
             if let existing {
                 name = existing.name

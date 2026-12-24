@@ -48,13 +48,20 @@ private enum SearchSourceError: LocalizedError {
 }
 
 nonisolated struct SearchAggregator {
-    private let session: URLSession
-
-    init() {
-        let config = URLSessionConfiguration.default
+    private static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 12
         config.timeoutIntervalForResource = 20
-        self.session = URLSession(configuration: config)
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
+    private let session: URLSession
+
+    init(session: URLSession = SearchAggregator.sharedSession) {
+        self.session = session
     }
 
     func searchAll(
@@ -84,6 +91,11 @@ nonisolated struct SearchAggregator {
                 case let .success(items):
                     allResults.append(contentsOf: items)
                 case let .failure(error):
+                    // User typing a new query or closing Spotlight cancels the
+                    // previous search — never log cancellation as a disk error.
+                    if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                        continue
+                    }
                     // Source name + error kind only; never the source URL
                     // or its credentials.
                     AppLog.failure(.search, "搜索源「\(name)」", error)
@@ -179,20 +191,19 @@ nonisolated struct SearchAggregator {
             }
             switch source.type {
             case .panSou:
-                let base = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                let healthURL = base.hasSuffix("/api/search")
-                    ? base.replacingOccurrences(of: "/api/search", with: "/api/health")
-                    : "\(base)/api/health"
+                let healthURL = Self.panSouURL(from: trimmed, targetPath: "/api/health")
                 var authEnabled = false
                 var healthOK = false
-                if let url = URL(string: healthURL) {
+                if let url = healthURL {
                     var req = URLRequest(url: url)
                     req.timeoutInterval = 8
                     let (data, resp) = try await session.data(for: req)
-                    if let http = resp as? HTTPURLResponse, (200..<400).contains(http.statusCode) {
+                    if let http = resp as? HTTPURLResponse,
+                       (200..<300).contains(http.statusCode),
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       (json["status"] as? String)?.lowercased() == "ok" || json["auth_enabled"] != nil {
                         healthOK = true
-                        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                           let enabled = json["auth_enabled"] as? Bool {
+                        if let enabled = json["auth_enabled"] as? Bool {
                             authEnabled = enabled
                         }
                     }
@@ -206,7 +217,7 @@ nonisolated struct SearchAggregator {
                     let ms = Int(Date().timeIntervalSince(start) * 1000)
                     return (false, ms, "已开启认证，请在编辑里填入「账号:密码」")
                 }
-                let items = try await searchPanSou(keyword: "测试", source: source, onlyQuark: false)
+                let items = try await searchPanSou(keyword: "测试", source: source, onlyQuark: false, hasRetriedAuth: true)
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
                 return (true, ms, "连接正常（\(items.count) 条）")
 
@@ -234,6 +245,27 @@ nonisolated struct SearchAggregator {
         return (user, pass)
     }
 
+    private static func panSouURL(from rawBase: String, targetPath: String) -> URL? {
+        guard var comps = URLComponents(string: rawBase.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        var path = comps.path
+        while path.hasSuffix("/") { path.removeLast() }
+        if path.hasSuffix("/api/search") {
+            path.removeLast("/api/search".count)
+        } else if path.hasSuffix("/api/health") {
+            path.removeLast("/api/health".count)
+        } else if path.hasSuffix("/api/auth/login") {
+            path.removeLast("/api/auth/login".count)
+        }
+        comps.path = path + targetPath
+        return comps.url
+    }
+
+    private static func authCacheKey(base: String, username: String, password: String) -> String {
+        "\(base)::\(username)::\(StableID.hexDigest(password))"
+    }
+
     private func resolvePanSouBearerToken(
         base: String,
         source: SearchSourceConfig,
@@ -247,15 +279,12 @@ nonisolated struct SearchAggregator {
             return raw
         }
 
-        let cacheKey = "\(base)::\(creds.username)"
+        let cacheKey = Self.authCacheKey(base: base, username: creds.username, password: creds.password)
         if !forceRefresh, let cached = await PanSouAuthCache.shared.token(for: cacheKey) {
             return cached
         }
 
-        let loginEndpoint = base.hasSuffix("/api/search")
-            ? base.replacingOccurrences(of: "/api/search", with: "/api/auth/login")
-            : "\(base)/api/auth/login"
-        guard let url = URL(string: loginEndpoint) else {
+        guard let url = Self.panSouURL(from: base, targetPath: "/api/auth/login") else {
             throw URLError(.badURL)
         }
 
@@ -298,8 +327,7 @@ nonisolated struct SearchAggregator {
         hasRetriedAuth: Bool = false
     ) async throws -> [NetdiskResult] {
         let base = source.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let endpoint = base.hasSuffix("/api/search") ? base : "\(base)/api/search"
-        guard let url = URL(string: endpoint) else {
+        guard let url = Self.panSouURL(from: base, targetPath: "/api/search") else {
             throw URLError(.badURL)
         }
 
@@ -334,7 +362,7 @@ nonisolated struct SearchAggregator {
         if let http = response as? HTTPURLResponse {
             if http.statusCode == 401 {
                 if !hasRetriedAuth, let creds = Self.parseCredentialPair(source.authToken) {
-                    await PanSouAuthCache.shared.clear(for: "\(base)::\(creds.username)")
+                    await PanSouAuthCache.shared.clear(for: Self.authCacheKey(base: base, username: creds.username, password: creds.password))
                     return try await searchPanSou(keyword: keyword, source: source, onlyQuark: onlyQuark, hasRetriedAuth: true)
                 }
                 if source.authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -345,9 +373,12 @@ nonisolated struct SearchAggregator {
                 }
                 throw SearchSourceError.authFailed("令牌或账号密码无效")
             }
+            if http.statusCode == 405 || http.statusCode == 501 {
+                // Fallback to GET only when server rejects POST.
+                return try await searchPanSouGET(url: url, base: base, keyword: keyword, source: source, bearerToken: bearerToken, onlyQuark: onlyQuark, hasRetriedAuth: hasRetriedAuth)
+            }
             if http.statusCode >= 400 {
-                // Fallback to GET if server doesn't accept POST
-                return try await searchPanSouGET(endpoint: endpoint, keyword: keyword, source: source, bearerToken: bearerToken, onlyQuark: onlyQuark)
+                throw SearchSourceError.httpError(http.statusCode)
             }
         }
         guard (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
@@ -357,18 +388,37 @@ nonisolated struct SearchAggregator {
     }
 
     private func searchPanSouGET(
-        endpoint: String,
+        url endpointURL: URL,
+        base: String,
         keyword: String,
         source: SearchSourceConfig,
         bearerToken: String?,
-        onlyQuark: Bool
+        onlyQuark: Bool,
+        hasRetriedAuth: Bool
     ) async throws -> [NetdiskResult] {
-        guard var comps = URLComponents(string: endpoint) else { throw URLError(.badURL) }
-        var items = [URLQueryItem(name: "kw", value: keyword), URLQueryItem(name: "res", value: "merge")]
+        guard var comps = URLComponents(url: endpointURL, resolvingAgainstBaseURL: false) else { throw URLError(.badURL) }
+        var items = comps.queryItems ?? []
+        items.removeAll { ["kw", "res", "src", "cloud_types", "channels"].contains($0.name) }
+        items.append(contentsOf: [
+            URLQueryItem(name: "kw", value: keyword),
+            URLQueryItem(name: "res", value: "merge"),
+            URLQueryItem(name: "src", value: "all")
+        ])
         if onlyQuark || source.onlyQuark {
             items.append(URLQueryItem(name: "cloud_types", value: "quark"))
         }
+        let channels = source.customChannels
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        if !channels.isEmpty {
+            items.append(URLQueryItem(name: "channels", value: channels.joined(separator: ",")))
+        }
         comps.queryItems = items
+        // Encode literal `+` as `%2B` so Go/PHP servers don't decode it as space ("HDR10+").
+        if let q = comps.percentEncodedQuery {
+            comps.percentEncodedQuery = q.replacingOccurrences(of: "+", with: "%2B")
+        }
         guard let url = comps.url else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
@@ -379,6 +429,11 @@ nonisolated struct SearchAggregator {
         do {
             data = try await getDataWithRetry(req)
         } catch SearchSourceError.httpError(401) {
+            if !hasRetriedAuth, let creds = Self.parseCredentialPair(source.authToken) {
+                await PanSouAuthCache.shared.clear(for: Self.authCacheKey(base: base, username: creds.username, password: creds.password))
+                let fresh = try await resolvePanSouBearerToken(base: base, source: source, forceRefresh: true)
+                return try await searchPanSouGET(url: endpointURL, base: base, keyword: keyword, source: source, bearerToken: fresh, onlyQuark: onlyQuark, hasRetriedAuth: true)
+            }
             throw source.authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? SearchSourceError.authRequired
                 : SearchSourceError.authFailed("令牌或账号密码无效")
@@ -428,20 +483,26 @@ nonisolated struct SearchAggregator {
         }
 
         var results: [NetdiskResult] = []
-        for (idx, dict) in rawItems.enumerated() {
-            let url = (dict["url"] as? String) ?? (dict["link"] as? String) ?? ""
+        for dict in rawItems {
+            let url = ((dict["url"] as? String) ?? (dict["link"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !url.isEmpty else { continue }
             let rawTitle = (dict["note"] as? String)?.nonEmpty
                 ?? (dict["title"] as? String)?.nonEmpty
                 ?? (dict["work_title"] as? String)?.nonEmpty
                 ?? "未命名资源"
+            // Check URL host first so generic `type` values like "education"/"document"
+            // don't false-match "uc".
+            let urlProvider = TitleParser.detectProvider(from: url)
             let cloudTypeText = ((dict["cloud_type"] as? String) ?? (dict["type"] as? String) ?? "").lowercased()
             let provider: CloudDriveProvider
-            if cloudTypeText.contains("quark") || cloudTypeText.contains("夸克") {
+            if urlProvider != .other {
+                provider = urlProvider
+            } else if cloudTypeText.contains("quark") || cloudTypeText.contains("夸克") {
                 provider = .quark
-            } else if cloudTypeText.contains("ali") || cloudTypeText.contains("阿里") {
+            } else if cloudTypeText.contains("aliyun") || cloudTypeText.contains("alipan") || cloudTypeText.contains("阿里") {
                 provider = .aliyun
-            } else if cloudTypeText.contains("uc") {
+            } else if cloudTypeText == "uc" || cloudTypeText.contains("uc网盘") {
                 provider = .uc
             } else if cloudTypeText.contains("baidu") || cloudTypeText.contains("百度") {
                 provider = .baidu
@@ -450,22 +511,24 @@ nonisolated struct SearchAggregator {
             } else if cloudTypeText.contains("123") {
                 provider = .drive123
             } else {
-                provider = TitleParser.detectProvider(from: url)
+                provider = .other
             }
 
             if onlyQuark && provider != .quark { continue }
 
             let parsed = TitleParser.parse(rawTitle)
-            let code = (dict["password"] as? String)?.nonEmpty ?? (dict["code"] as? String)?.nonEmpty
+            let code = (dict["password"] as? String)?.nonEmpty
+                ?? (dict["code"] as? String)?.nonEmpty
+                ?? (dict["pwd"] as? String)?.nonEmpty
+                ?? (dict["passcode"] as? String)?.nonEmpty
+                ?? TitleParser.extractQuarkShare(from: rawTitle)?.passcode
             let size = (dict["size"] as? String)?.nonEmpty
             let time = (dict["datetime"] as? String)?.nonEmpty ?? (dict["time"] as? String)?.nonEmpty
             let itemSource = (dict["source"] as? String)?.nonEmpty ?? sourceName
 
             results.append(NetdiskResult(
-                // StableID instead of hashValue: hashValue is randomized per
-                // launch, so the same result would get a new ID every time
-                // the app restarts (breaking history/favorite matching).
-                id: StableID.stableID(prefix: "ps-\(sourceName)-\(idx)", value: url),
+                // Deterministic StableID independent of dictionary iteration order.
+                id: StableID.stableID(prefix: "ps", components: [sourceName, url]),
                 title: rawTitle,
                 cleanTitle: parsed.cleanTitle,
                 shareURL: url,
@@ -496,6 +559,9 @@ nonisolated struct SearchAggregator {
         items.append(URLQueryItem(name: "ac", value: "detail"))
         items.append(URLQueryItem(name: "wd", value: keyword))
         comps.queryItems = items
+        if let q = comps.percentEncodedQuery {
+            comps.percentEncodedQuery = q.replacingOccurrences(of: "+", with: "%2B")
+        }
         guard let url = comps.url else { throw URLError(.badURL) }
 
         var req = URLRequest(url: url)
@@ -524,8 +590,14 @@ nonisolated struct SearchAggregator {
         for entry in list {
             let vodName = (entry["vod_name"] as? String) ?? "未命名"
             let pic = (entry["vod_pic"] as? String)?.nonEmpty
-            let yearStr = (entry["vod_year"] as? String) ?? ""
-            let year = Int(yearStr.prefix(4))
+            let year: Int?
+            if let yearInt = entry["vod_year"] as? Int, yearInt > 1900 {
+                year = yearInt
+            } else if let yearStr = entry["vod_year"] as? String {
+                year = Int(yearStr.prefix(4))
+            } else {
+                year = nil
+            }
             let remarks = (entry["vod_remarks"] as? String)?.nonEmpty
             let content = (entry["vod_content"] as? String)?.replacing(#/<[^>]+>/#, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
             let time = (entry["vod_time"] as? String)?.nonEmpty
@@ -534,10 +606,6 @@ nonisolated struct SearchAggregator {
 
             let playGroups = playURLRaw.components(separatedBy: "$$$")
             let fromGroups = playFromRaw.components(separatedBy: "$$$")
-
-            var episodes: [MediaEpisode] = []
-            var shareURL: String?
-            var detectedProvider: CloudDriveProvider = .other
 
             // Prefer Quark share group if present
             var chosenIndex = 0
@@ -552,71 +620,138 @@ nonisolated struct SearchAggregator {
                 }
             }
 
+            let parsed = TitleParser.parse("\(vodName) \(remarks ?? "")")
+            let rawVodID = entry["vod_id"]
+            let vodID: String
+            if let s = rawVodID as? String, !s.isEmpty {
+                vodID = s
+            } else if let i = rawVodID as? Int {
+                vodID = "\(i)"
+            } else {
+                vodID = StableID.stableID(prefix: "", components: [sourceName, vodName, playURLRaw])
+            }
+
+            var directEpisodes: [MediaEpisode] = []
+            var cloudShares: [(title: String, url: String, provider: CloudDriveProvider, passcode: String?)] = []
+
             if chosenIndex < playGroups.count {
                 let pairs = playGroups[chosenIndex].components(separatedBy: "#")
-                for (epIdx, pair) in pairs.enumerated() {
-                    let kv = pair.components(separatedBy: "$")
-                    let epTitle = kv.count >= 2 ? kv[0] : "第\(epIdx + 1)集"
-                    let epURL = kv.count >= 2 ? kv[1] : kv[0]
-                    guard epURL.hasPrefix("http") else { continue }
-                    if shareURL == nil && epURL.contains("pan.quark.cn") {
-                        shareURL = epURL
-                        detectedProvider = .quark
-                    } else if detectedProvider == .other {
-                        detectedProvider = TitleParser.detectProvider(from: epURL)
+                for (epIdx, rawPair) in pairs.enumerated() {
+                    let pair = rawPair.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !pair.isEmpty else { continue }
+                    let parts = pair.split(separator: "$", maxSplits: 1, omittingEmptySubsequences: false)
+                    let epTitle = parts.count >= 2 ? String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines) : "第\(epIdx + 1)集"
+                    let epURL = (parts.count >= 2 ? String(parts[1]) : String(parts[0])).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard epURL.lowercased().hasPrefix("http://") || epURL.lowercased().hasPrefix("https://") else { continue }
+
+                    let detected = TitleParser.detectProvider(from: epURL)
+                    if detected != .other {
+                        let pass = TitleParser.extractQuarkShare(from: pair)?.passcode
+                        cloudShares.append((epTitle, epURL, detected, pass))
+                    } else {
+                        directEpisodes.append(MediaEpisode(
+                            id: "cms-ep-\(vodID)-\(epIdx)",
+                            index: directEpisodes.count + 1,
+                            title: epTitle.isEmpty ? "第\(directEpisodes.count + 1)集" : epTitle,
+                            streamURL: epURL
+                        ))
                     }
-                    episodes.append(MediaEpisode(
-                        id: "cms-ep-\(epIdx)",
-                        index: epIdx + 1,
-                        title: epTitle,
-                        streamURL: epURL.contains("pan.quark.cn") ? nil : epURL
-                    ))
                 }
             }
 
-            if onlyQuark && detectedProvider != .quark {
-                continue
+            if !cloudShares.isEmpty {
+                for (shareIdx, share) in cloudShares.enumerated() {
+                    if onlyQuark && share.provider != .quark { continue }
+                    let suffix = cloudShares.count > 1 ? " · \(share.title)" : ""
+                    results.append(NetdiskResult(
+                        id: "cms-\(sourceName)-\(vodID)-\(shareIdx)",
+                        title: vodName + (remarks.map { " (\($0))" } ?? "") + suffix,
+                        cleanTitle: parsed.cleanTitle,
+                        shareURL: share.url,
+                        directPlayURL: nil,
+                        passcode: share.passcode,
+                        provider: share.provider,
+                        sourceName: sourceName,
+                        qualityTags: parsed.qualityTags,
+                        sizeText: remarks,
+                        updatedAtText: time,
+                        posterURL: pic,
+                        year: year ?? parsed.year,
+                        overview: content?.nonEmpty,
+                        rawEpisodes: []
+                    ))
+                }
+            } else if !directEpisodes.isEmpty && !onlyQuark {
+                results.append(NetdiskResult(
+                    id: "cms-\(sourceName)-\(vodID)",
+                    title: vodName + (remarks.map { " (\($0))" } ?? ""),
+                    cleanTitle: parsed.cleanTitle,
+                    shareURL: nil,
+                    directPlayURL: directEpisodes.first?.streamURL,
+                    passcode: nil,
+                    provider: .other,
+                    sourceName: sourceName,
+                    qualityTags: parsed.qualityTags,
+                    sizeText: remarks,
+                    updatedAtText: time,
+                    posterURL: pic,
+                    year: year ?? parsed.year,
+                    overview: content?.nonEmpty,
+                    rawEpisodes: directEpisodes
+                ))
             }
-
-            let parsed = TitleParser.parse("\(vodName) \(remarks ?? "")")
-            // Deterministic fallback when the source gives no vod_id:
-            // a random UUID would make the same result a new ID on
-            // every search, breaking history/favorite matching.
-            let vodID = (entry["vod_id"]).map { "\($0)" }
-                ?? StableID.stableID(prefix: "", components: [sourceName, vodName, playURLRaw])
-
-            results.append(NetdiskResult(
-                id: "cms-\(sourceName)-\(vodID)",
-                title: vodName + (remarks.map { " (\($0))" } ?? ""),
-                cleanTitle: parsed.cleanTitle,
-                shareURL: shareURL,
-                directPlayURL: shareURL == nil ? episodes.first?.streamURL : nil,
-                passcode: nil,
-                provider: detectedProvider,
-                sourceName: sourceName,
-                qualityTags: parsed.qualityTags,
-                sizeText: remarks,
-                updatedAtText: time,
-                posterURL: pic,
-                year: year ?? parsed.year,
-                overview: content?.nonEmpty,
-                rawEpisodes: episodes
-            ))
         }
         return results
     }
 
-    /// Deduplicate by share URL or (source + title + year). The year is
-    /// part of the key so same-named titles from different years (remakes,
-    /// new seasons) are never merged into one another. Pure and internal
-    /// so the merge rules are unit-testable.
+    /// Deduplicates by canonicalized share URL (or source + title + year) and
+    /// merges metadata from duplicate hits so passcodes, quality tags, sizes,
+    /// posters, and overviews are never lost to non-deterministic TaskGroup order.
     static func deduplicated(_ results: [NetdiskResult]) -> [NetdiskResult] {
-        var seen = Set<String>()
-        return results.filter { item in
-            let key = item.shareURL ?? item.directPlayURL
-                ?? "\(item.sourceName)::\(item.cleanTitle)::\(item.year.map(String.init) ?? "unknown")"
-            return seen.insert(key).inserted
+        var merged: [NetdiskResult] = []
+        var indexByKey: [String: Int] = [:]
+
+        for item in results {
+            let key: String
+            if let share = item.shareURL {
+                key = canonicalShareKey(share)
+            } else if let direct = item.directPlayURL {
+                key = direct.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                key = "\(item.sourceName)::\(item.cleanTitle)::\(item.year.map(String.init) ?? "unknown")"
+            }
+
+            if let existingIdx = indexByKey[key] {
+                var current = merged[existingIdx]
+                if (current.passcode ?? "").isEmpty, let p = item.passcode, !p.isEmpty { current.passcode = p }
+                if (current.sizeText ?? "").isEmpty, let s = item.sizeText, !s.isEmpty { current.sizeText = s }
+                if (current.posterURL ?? "").isEmpty, let p = item.posterURL, !p.isEmpty { current.posterURL = p }
+                if current.year == nil, let y = item.year { current.year = y }
+                if (current.overview ?? "").isEmpty, let o = item.overview, !o.isEmpty { current.overview = o }
+                if (current.updatedAtText ?? "").isEmpty, let u = item.updatedAtText, !u.isEmpty { current.updatedAtText = u }
+                if item.rawEpisodes.count > current.rawEpisodes.count { current.rawEpisodes = item.rawEpisodes }
+                if !item.qualityTags.isEmpty {
+                    var tagSeen = Set(current.qualityTags)
+                    for tag in item.qualityTags where tagSeen.insert(tag).inserted {
+                        current.qualityTags.append(tag)
+                    }
+                }
+                merged[existingIdx] = current
+            } else {
+                indexByKey[key] = merged.count
+                merged.append(item)
+            }
         }
+        return merged
+    }
+
+    private static func canonicalShareKey(_ raw: String) -> String {
+        if let quark = TitleParser.extractQuarkShare(from: raw) {
+            return quark.normalizedURL.lowercased()
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
     }
 
     /// Relevance-first ranking: an exact title match must always outrank a
@@ -626,7 +761,11 @@ nonisolated struct SearchAggregator {
     static func score(_ result: NetdiskResult, keyword: String) -> Int {
         var total = 0
 
-        let query = Self.normalizedForMatch(keyword)
+        // Strip trailing/standalone year before comparing against `cleanTitle`
+        // (which has the year removed), so "三体 2023" still gets the exact-match bonus.
+        let queryYear = Self.year(in: keyword)
+        let titleQueryRaw = queryYear.map { keyword.replacingOccurrences(of: "\($0)", with: " ") } ?? keyword
+        let query = Self.normalizedForMatch(titleQueryRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? keyword : titleQueryRaw)
         let clean = Self.normalizedForMatch(result.cleanTitle)
         let raw = Self.normalizedForMatch(result.title)
         if !query.isEmpty {
@@ -650,7 +789,7 @@ nonisolated struct SearchAggregator {
 
         // A year typed in the query is a strong intent signal: matching
         // year jumps up, a different known year drops below unknown.
-        if let queryYear = Self.year(in: keyword) {
+        if let queryYear {
             if result.year == queryYear {
                 total += 350
             } else if result.year != nil {
@@ -677,10 +816,10 @@ nonisolated struct SearchAggregator {
     }
 
     private static func year(in text: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: #"(19|20)\d{2}"#) else { return nil }
+        guard let regex = try? NSRegularExpression(pattern: #"(?:^|[^0-9])((?:19|20)\d{2})(?:$|[^0-9])"#) else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         guard let match = regex.firstMatch(in: text, range: range),
-              let yearRange = Range(match.range, in: text) else { return nil }
+              let yearRange = Range(match.range(at: 1), in: text) else { return nil }
         return Int(text[yearRange])
     }
 }

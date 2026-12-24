@@ -5,13 +5,18 @@ import CoreImage.CIFilterBuiltins
 import ImageIO
 import SwiftUI
 
+@Observable
 @MainActor
 private final class RemoteImageCache {
     static let shared = RemoteImageCache()
-    private let cache = NSCache<NSString, NSImage>()
-    private let blurredCache = NSCache<NSString, NSImage>()
+    @ObservationIgnored private let cache = NSCache<NSString, NSImage>()
+    @ObservationIgnored private let blurredCache = NSCache<NSString, NSImage>()
     /// Coalesces concurrent downloads of the same URL into a single request.
-    private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    @ObservationIgnored private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    /// Monotonically bumped on `clearAll()` so permanently mounted views drop
+    /// retained `@State` images and in-flight downloads cannot refill cleared caches.
+    private(set) var cacheEpoch: Int = 0
+    @ObservationIgnored private nonisolated static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     init() {
         cache.countLimit = 450
@@ -42,6 +47,7 @@ private final class RemoteImageCache {
     /// cancels downloads still in flight so they cannot refill the cache
     /// right after a manual clear. Visible artwork re-fetches on demand.
     func clearAll() {
+        cacheEpoch &+= 1
         cache.removeAllObjects()
         blurredCache.removeAllObjects()
         for task in inFlight.values { task.cancel() }
@@ -57,13 +63,16 @@ private final class RemoteImageCache {
         if let task = inFlight[raw] {
             return await task.value
         }
+        let startEpoch = cacheEpoch
         let task = Task<NSImage?, Never>.detached(priority: .utility) {
             await RemoteImageFetcher.download(from: raw)
         }
         inFlight[raw] = task
         let result = await task.value
-        inFlight[raw] = nil
-        if let result {
+        if inFlight[raw] == task {
+            inFlight[raw] = nil
+        }
+        if let result, startEpoch == cacheEpoch, !task.isCancelled {
             store(result, for: raw)
         }
         return result
@@ -114,9 +123,8 @@ private final class RemoteImageCache {
         sat.inputImage = blur.outputImage?.cropped(to: scaled.extent)
         sat.saturation = 1.24
 
-        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
         guard let output = sat.outputImage,
-              let cgImage = ciContext.createCGImage(output, from: scaled.extent) else {
+              let cgImage = Self.ciContext.createCGImage(output, from: scaled.extent) else {
             return nil
         }
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
@@ -182,7 +190,7 @@ struct PreBlurredArtworkView: View {
     @State private var blurredKey: String?
 
     private var taskKey: String {
-        "\(primaryURL ?? "")|\(fallbackURL ?? "")"
+        "\(primaryURL ?? "")|\(fallbackURL ?? "")|\(RemoteImageCache.shared.cacheEpoch)"
     }
 
     var body: some View {
@@ -300,13 +308,17 @@ struct CachedPosterImage: View {
     /// the real artwork is on screen, or show a titled placeholder on failure.
     var onStateChange: ((Bool, Bool) -> Void)? = nil
     @State private var loadedImage: NSImage?
-    /// Which request `loadedImage` belongs to; a previous poster is never
-    /// shown for a new URL, even for one frame.
-    @State private var loadedForURL: String?
+    /// Which request (URL + cacheEpoch) `loadedImage` belongs to; a previous
+    /// poster is never shown for a new URL or after a manual cache clear.
+    @State private var loadedForKey: String?
+
+    private var currentKey: String {
+        "\(urlString)|\(fallbackURLString ?? "")|\(RemoteImageCache.shared.cacheEpoch)"
+    }
 
     var body: some View {
         Group {
-            if let display = (loadedForURL == urlString ? loadedImage : nil) ?? immediateCachedImage {
+            if let display = (loadedForKey == currentKey ? loadedImage : nil) ?? immediateCachedImage {
                 Image(nsImage: display)
                     .resizable()
                     .scaledToFill()
@@ -315,33 +327,34 @@ struct CachedPosterImage: View {
                 Color.clear
             }
         }
-        .task(id: "\(urlString)|\(fallbackURLString ?? "")") {
-            if loadedForURL != urlString {
+        .task(id: currentKey) {
+            let key = currentKey
+            if loadedForKey != key {
                 loadedImage = nil
-                loadedForURL = nil
+                loadedForKey = nil
             }
             if let cached = RemoteImageCache.shared.image(for: urlString) {
                 loadedImage = cached
-                loadedForURL = urlString
+                loadedForKey = key
                 onStateChange?(true, false)
                 return
             }
             if let fb = fallbackURLString, let fbCached = RemoteImageCache.shared.image(for: fb) {
                 loadedImage = fbCached
-                loadedForURL = urlString
+                loadedForKey = key
                 onStateChange?(true, false)
             }
             if let fetched = await RemoteImageFetcher.fetch(from: urlString) {
                 guard !Task.isCancelled else { return }
                 loadedImage = fetched
-                loadedForURL = urlString
+                loadedForKey = key
                 onStateChange?(true, false)
             } else if let fb = fallbackURLString, fb != urlString, let fetchedFB = await RemoteImageFetcher.fetch(from: fb) {
                 guard !Task.isCancelled else { return }
                 loadedImage = fetchedFB
-                loadedForURL = urlString
+                loadedForKey = key
                 onStateChange?(true, false)
-            } else if loadedForURL != urlString {
+            } else if loadedForKey != key {
                 guard !Task.isCancelled else { return }
                 onStateChange?(false, true)
             }

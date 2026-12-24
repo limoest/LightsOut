@@ -11,6 +11,7 @@ import MediaPlayer
 @MainActor
 final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate {
     private var controller: AVPictureInPictureController?
+    private weak var preparedLayer: AVPlayerLayer?
     private(set) var isActive = false
     var onActiveChange: ((Bool) -> Void)?
 
@@ -18,11 +19,14 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
         AVPictureInPictureController.isPictureInPictureSupported()
     }
 
-    /// Create the controller as soon as the layer is in a window so that
-    /// `isPictureInPicturePossible` has time to become true before the user
-    /// asks for PiP.
+    /// Create (or recreate if SwiftUI rebuilt the host layer after window
+    /// close/reopen) the PiP controller bound to `playerLayer`.
     func prepare(playerLayer: AVPlayerLayer) {
-        guard Self.isSupported, controller == nil else { return }
+        guard Self.isSupported else { return }
+        if preparedLayer === playerLayer, controller != nil { return }
+        controller?.delegate = nil
+        controller = nil
+        preparedLayer = playerLayer
         guard let pip = AVPictureInPictureController(playerLayer: playerLayer) else { return }
         pip.delegate = self
         controller = pip
@@ -37,7 +41,7 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
 
     func toggle(playerLayer: AVPlayerLayer?) -> ToggleResult {
         guard Self.isSupported else { return .unsupported }
-        if controller == nil, let playerLayer {
+        if let playerLayer, (controller == nil || preparedLayer !== playerLayer) {
             prepare(playerLayer: playerLayer)
         }
         guard let controller else { return .notReady }
@@ -76,8 +80,6 @@ final class PlayerPiPController: NSObject, AVPictureInPictureControllerDelegate 
         _ controller: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
-        // The player overlay never leaves the window while PiP is active,
-        // so there is nothing to restore beyond reporting success.
         completionHandler(true)
     }
 
@@ -107,63 +109,83 @@ final class NowPlayingController: NSObject {
     var onPrevious: (() -> Void)?
 
     private var isSetUp = false
+    private var registeredTargets: [(MPRemoteCommand, Any)] = []
     private var artworkURLString: String?
     private var artwork: MPMediaItemArtwork?
+    private var artworkTask: Task<Void, Never>?
     private var lastInfo: [String: Any] = [:]
 
     func setUp() {
         guard !isSetUp else { return }
         isSetUp = true
+        // Register all MPRemoteCommand targets inside a `nonisolated` helper
+        // so Swift 6 does NOT infer `@MainActor` isolation on the ObjC callback
+        // closures — MediaRemote invokes them on a background queue, which
+        // otherwise triggers a guaranteed SIGTRAP (`dispatch_assert_queue_fail`).
+        registeredTargets = Self.registerCommandTargets(for: self)
+    }
+
+    private nonisolated static func registerCommandTargets(for controller: NowPlayingController) -> [(MPRemoteCommand, Any)] {
         let center = MPRemoteCommandCenter.shared()
+        var targets: [(MPRemoteCommand, Any)] = []
 
         center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onPlay?() }
+        targets.append((center.playCommand, center.playCommand.addTarget { [weak controller] _ in
+            Task { @MainActor in controller?.onPlay?() }
             return .success
-        }
+        }))
+
         center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onPause?() }
+        targets.append((center.pauseCommand, center.pauseCommand.addTarget { [weak controller] _ in
+            Task { @MainActor in controller?.onPause?() }
             return .success
-        }
+        }))
+
         center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onToggle?() }
+        targets.append((center.togglePlayPauseCommand, center.togglePlayPauseCommand.addTarget { [weak controller] _ in
+            Task { @MainActor in controller?.onToggle?() }
             return .success
-        }
+        }))
+
         center.skipForwardCommand.isEnabled = true
         center.skipForwardCommand.preferredIntervals = [10]
-        center.skipForwardCommand.addTarget { [weak self] event in
+        targets.append((center.skipForwardCommand, center.skipForwardCommand.addTarget { [weak controller] event in
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-            Task { @MainActor in self?.onSeekBy?(interval) }
+            Task { @MainActor in controller?.onSeekBy?(interval) }
             return .success
-        }
+        }))
+
         center.skipBackwardCommand.isEnabled = true
         center.skipBackwardCommand.preferredIntervals = [10]
-        center.skipBackwardCommand.addTarget { [weak self] event in
+        targets.append((center.skipBackwardCommand, center.skipBackwardCommand.addTarget { [weak controller] event in
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-            Task { @MainActor in self?.onSeekBy?(-interval) }
+            Task { @MainActor in controller?.onSeekBy?(-interval) }
             return .success
-        }
+        }))
+
         center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onNext?() }
+        targets.append((center.nextTrackCommand, center.nextTrackCommand.addTarget { [weak controller] _ in
+            Task { @MainActor in controller?.onNext?() }
             return .success
-        }
+        }))
+
         center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onPrevious?() }
+        targets.append((center.previousTrackCommand, center.previousTrackCommand.addTarget { [weak controller] _ in
+            Task { @MainActor in controller?.onPrevious?() }
             return .success
-        }
+        }))
+
         center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+        targets.append((center.changePlaybackPositionCommand, center.changePlaybackPositionCommand.addTarget { [weak controller] event in
             guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
             let target = positionEvent.positionTime
-            Task { @MainActor in self?.onSeekTo?(target) }
+            Task { @MainActor in controller?.onSeekTo?(target) }
             return .success
-        }
+        }))
+
+        return targets
     }
 
     func update(
@@ -175,6 +197,16 @@ final class NowPlayingController: NSObject {
         isPlaying: Bool,
         artworkURLString: String?
     ) {
+        let normalizedURL = artworkURLString?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveURL = (normalizedURL?.isEmpty == false) ? normalizedURL : nil
+
+        if effectiveURL != self.artworkURLString {
+            artworkTask?.cancel()
+            artworkTask = nil
+            artwork = nil
+            self.artworkURLString = effectiveURL
+        }
+
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyMediaType: MPMediaType.movie.rawValue,
@@ -196,22 +228,25 @@ final class NowPlayingController: NSObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
 
-        if let artworkURLString, artworkURLString != self.artworkURLString,
-           let url = URL(string: artworkURLString) {
-            self.artworkURLString = artworkURLString
-            Task { [weak self] in
-                guard let (data, _) = try? await URLSession.shared.data(from: url),
-                      let image = NSImage(data: data) else { return }
-                let imageSize = image.size
-                await MainActor.run {
-                    guard let self, self.artworkURLString == artworkURLString else { return }
-                    // Capture Data (Sendable), decode inside the handler.
-                    let art = MPMediaItemArtwork(boundsSize: imageSize) { _ in
-                        NSImage(data: data) ?? NSImage()
+        if let targetURLStr = effectiveURL, artwork == nil, artworkTask == nil,
+           let url = URL(string: targetURLStr) {
+            artworkTask = Task.detached(priority: .utility) { [weak self] in
+                guard let result = await Self.fetchArtwork(from: url) else {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.artworkURLString == targetURLStr else { return }
+                        // Reset so a later tick can retry after a transient failure.
+                        self.artworkURLString = nil
+                        self.artworkTask = nil
                     }
-                    self.artwork = art
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.isSetUp, self.artworkURLString == targetURLStr else { return }
+                    self.artwork = result
+                    self.artworkTask = nil
                     var updated = self.lastInfo
-                    updated[MPMediaItemPropertyArtwork] = art
+                    updated[MPMediaItemPropertyArtwork] = result
                     self.lastInfo = updated
                     MPNowPlayingInfoCenter.default().nowPlayingInfo = updated
                 }
@@ -219,16 +254,37 @@ final class NowPlayingController: NSObject {
         }
     }
 
+    private nonisolated static func fetchArtwork(from url: URL) async -> MPMediaItemArtwork? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        let host = (url.host ?? "").lowercased()
+        if host.contains("doubanio.com") || host.contains("douban.com") {
+            req.setValue("https://movie.douban.com/", forHTTPHeaderField: "Referer")
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+        }
+        guard let (data, response) = try? await URLSession.shared.data(for: req),
+              (response as? HTTPURLResponse).map({ (200..<400).contains($0.statusCode) }) ?? true,
+              let image = NSImage(data: data),
+              image.size.width > 0, image.size.height > 0 else {
+            return nil
+        }
+        return makeArtwork(from: data, size: image.size)
+    }
+
+    private nonisolated static func makeArtwork(from data: Data, size: CGSize) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: size) { _ in
+            NSImage(data: data) ?? NSImage()
+        }
+    }
+
     func clear() {
-        let center = MPRemoteCommandCenter.shared()
-        center.playCommand.removeTarget(nil)
-        center.pauseCommand.removeTarget(nil)
-        center.togglePlayPauseCommand.removeTarget(nil)
-        center.skipForwardCommand.removeTarget(nil)
-        center.skipBackwardCommand.removeTarget(nil)
-        center.nextTrackCommand.removeTarget(nil)
-        center.previousTrackCommand.removeTarget(nil)
-        center.changePlaybackPositionCommand.removeTarget(nil)
+        artworkTask?.cancel()
+        artworkTask = nil
+        for (command, token) in registeredTargets {
+            command.removeTarget(token)
+            command.isEnabled = false
+        }
+        registeredTargets.removeAll()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         isSetUp = false

@@ -48,7 +48,7 @@ struct PosterCard: View {
                         .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 48, height: 48)
-                        .glassEffect(.regular.interactive(), in: .circle)
+                        .glassEffect(.regular, in: .circle)
                         .environment(\.colorScheme, .dark)
                         .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
                         .opacity(isHovered ? 1 : 0)
@@ -144,10 +144,10 @@ struct PosterCard: View {
             // One restrained lift; reduce-motion keeps only border/shadow.
             .scaleEffect(isHovered && !reduceMotion ? 1.02 : 1.0)
             .offset(y: isHovered && !reduceMotion ? -2 : 0)
-            .zIndex(isHovered ? 2 : 0)
             .animation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp, value: isHovered)
         }
         .buttonStyle(PressScaleButtonStyle(pressedScale: 0.965))
+        .zIndex(isHovered ? 2 : 0)
         .onHover { hovering in
             isHovered = hovering
         }

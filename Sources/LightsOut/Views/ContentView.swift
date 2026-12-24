@@ -126,6 +126,7 @@ struct ContentView: View {
                             store.selectedMediaDetail = nil
                         }
                     }
+                    .id(detail.id)
                     .transition(
                         reduceMotion
                             ? .opacity
@@ -185,7 +186,7 @@ struct ContentView: View {
                     VStack {
                         HStack(spacing: 8) {
                             Image(systemName: toast.isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                                .foregroundStyle(toast.isError ? .orange : LightsOutTheme.accentBright)
+                                .foregroundStyle(toast.isError ? .orange : LightsOutTheme.accentText(for: scheme))
                             Text(toast.message)
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
@@ -211,7 +212,7 @@ struct ContentView: View {
             handleDrop(providers: providers)
         }
         .environment(\.colorScheme, scheme)
-        .preferredColorScheme(scheme)
+        .preferredColorScheme(store.settings.appearance.colorScheme)
         .onChange(of: store.settings.appearance, initial: true) { _, newMode in
             appearanceController.apply(mode: newMode)
         }
@@ -252,6 +253,10 @@ struct ContentView: View {
                 } onSkip: {
                     store.skipAvailableUpdate()
                 }
+            } else {
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .onAppear { store.isUpdateNotesPresented = false }
             }
         }
     }
@@ -263,7 +268,7 @@ struct ContentView: View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.down.circle.fill")
                 .font(.system(size: 17))
-                .foregroundStyle(LightsOutTheme.accentBright)
+                .foregroundStyle(LightsOutTheme.accentText(for: scheme))
             VStack(alignment: .leading, spacing: 1) {
                 Text("新版本 v\(release.version) 可用")
                     .font(.system(size: 13, weight: .semibold))
@@ -277,7 +282,7 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
             .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(LightsOutTheme.accentBright)
+            .foregroundStyle(LightsOutTheme.accentText(for: scheme))
             .help("查看 v\(release.version) 的更新日志")
             Button {
                 withAnimation(overlayFade) {
@@ -356,6 +361,14 @@ struct ContentView: View {
         if active && escMonitor == nil {
             escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 guard event.keyCode == 53 else { return event }
+                // Don't hijack Escape while another window, modal sheet, or IME
+                // candidate window owns the key event.
+                guard event.window === NSApp.mainWindow,
+                      event.window?.attachedSheet == nil,
+                      NSApp.modalWindow == nil,
+                      !((NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() ?? false) else {
+                    return event
+                }
                 if store.activePlayback != nil { return event }
                 if store.selectedMediaDetail != nil {
                     withAnimation(overlayFade) {
@@ -397,7 +410,7 @@ private struct UpdateNotesSheet: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 30))
-                    .foregroundStyle(LightsOutTheme.accentBright)
+                    .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(release.name)
                         .font(.system(size: 17, weight: .semibold))

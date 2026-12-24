@@ -88,7 +88,7 @@ struct DanmakuCanvasView: View {
     /// Last comment admitted to a scrolling lane, used to compute when the
     /// next comment may enter that lane without overlapping it. Internal
     /// (with `requiredEntryTime`) so the lane math is unit-testable.
-    struct ScrollLaneState {
+    nonisolated struct ScrollLaneState: Sendable {
         var lastEntryTime: Double
         var lastWidth: CGFloat
         var lastSpeed: CGFloat
@@ -153,7 +153,7 @@ struct DanmakuCanvasView: View {
     /// behind `state`'s comment without ever overlapping it. Wider comments
     /// move faster (same transit duration), so a fast follower needs extra
     /// headway to avoid rear-ending a slower leader mid-screen.
-    static func requiredEntryTime(
+    nonisolated static func requiredEntryTime(
         after state: ScrollLaneState?,
         followerSpeed: CGFloat,
         canvasWidth: CGFloat
@@ -175,6 +175,7 @@ struct DanmakuCanvasView: View {
     }
 
     private func activeComments(at time: Double, canvasSize: CGSize) -> [PositionedComment] {
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return [] }
         let scrollDuration = max(3.0, config.speedSeconds)
         let fixedDuration = 4.2
         let lineHeight = max(24.0, config.fontSize * 1.48)
@@ -199,12 +200,6 @@ struct DanmakuCanvasView: View {
         let startIdx = firstIndex(atOrAfter: simulationStart)
         guard startIdx < comments.count else { return output }
 
-        // Blocked words (Settings → 弹幕): hidden comments never enter
-        // lane allocation, so they don't reserve space either.
-        let blocked = config.blockedWords
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
-
         var scrollLanes = [ScrollLaneState?](repeating: nil, count: laneCount)
         var scrollLaneActiveCounts = [Int](repeating: 0, count: laneCount)
         let topLaneCount = min(laneCount, 4)
@@ -214,10 +209,6 @@ struct DanmakuCanvasView: View {
         for idx in startIdx..<comments.count {
             let comment = comments[idx]
             if comment.timeSeconds > time { break }
-            if !blocked.isEmpty {
-                let lowered = comment.text.lowercased()
-                if blocked.contains(where: { lowered.contains($0) }) { continue }
-            }
 
             let elapsed = time - comment.timeSeconds
             let estimatedWidth = estimatedTextWidth(comment.text)
@@ -227,9 +218,11 @@ struct DanmakuCanvasView: View {
                 let speed = (canvasSize.width + estimatedWidth) / CGFloat(scrollDuration)
                 let isOnScreen = elapsed <= scrollDuration
                 // Topmost lane that is free at this comment's entry time.
+                // Lane selection is strictly deterministic from entry times (never
+                // gated by `isOnScreen` counts), so comments never teleport across
+                // lanes mid-flight as predecessors exit on the left.
                 var chosenLane: Int?
                 for lane in 0..<laneCount {
-                    if isOnScreen && scrollLaneActiveCounts[lane] >= perLaneCap { continue }
                     let required = Self.requiredEntryTime(
                         after: scrollLanes[lane],
                         followerSpeed: speed,
@@ -240,15 +233,13 @@ struct DanmakuCanvasView: View {
                         break
                     }
                 }
-                // Every lane is occupied at entry: drop this comment rather
-                // than stacking it on top of another one.
                 guard let lane = chosenLane else { continue }
                 scrollLanes[lane] = ScrollLaneState(
                     lastEntryTime: comment.timeSeconds,
                     lastWidth: estimatedWidth,
                     lastSpeed: speed
                 )
-                guard isOnScreen else { continue }
+                guard isOnScreen, scrollLaneActiveCounts[lane] < perLaneCap, output.count < maxOnScreen else { continue }
                 scrollLaneActiveCounts[lane] += 1
                 let progress = elapsed / scrollDuration
                 let startX = canvasSize.width + estimatedWidth * 0.5

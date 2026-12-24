@@ -232,7 +232,7 @@ struct TrackingView: View {
                                     if let badgeCount, badgeCount > 0 {
                                         Text("\(badgeCount)")
                                             .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                            .foregroundStyle(isActive ? LightsOutTheme.accent : LightsOutTheme.tertiaryText(for: scheme))
+                                            .foregroundStyle(isActive ? LightsOutTheme.accentText(for: scheme) : LightsOutTheme.tertiaryText(for: scheme))
                                             .contentTransition(.numericText())
                                             .animation(.easeInOut(duration: 0.18), value: badgeCount)
                                     }
@@ -374,7 +374,6 @@ struct TrackingView: View {
                             }
                         }
                         .animation(LightsOutMotion.crisp, value: isSelectingFavorites)
-                        .animation(.easeInOut(duration: 0.18), value: favoriteKindFilter)
                     }
 
                 case .history:
@@ -436,14 +435,15 @@ struct TrackingView: View {
         ) {
             Button("批量取消收藏", role: .destructive) {
                 let ids = selectedFavoriteIDs
+                let removed = store.favorites.filter { ids.contains($0.id) }.count
                 withAnimation(LightsOutMotion.crisp) {
-                    for item in store.favorites where ids.contains(item.id) {
-                        store.toggleFavorite(item)
-                    }
+                    store.favorites.removeAll { ids.contains($0.id) }
                     selectedFavoriteIDs.removeAll()
                     isSelectingFavorites = false
                 }
-                store.showToast("已取消收藏 \(ids.count) 部")
+                if removed > 0 {
+                    store.showToast("已取消收藏 \(removed) 部")
+                }
             }
             Button("取消", role: .cancel) {}
         }
@@ -454,14 +454,15 @@ struct TrackingView: View {
         ) {
             Button("批量删除", role: .destructive) {
                 let ids = selectedHistoryIDs
+                let removed = store.watchHistory.filter { ids.contains($0.id) }.count
                 withAnimation(LightsOutMotion.crisp) {
-                    for id in ids {
-                        store.removeHistory(id: id)
-                    }
+                    store.watchHistory.removeAll { ids.contains($0.id) }
                     selectedHistoryIDs.removeAll()
                     isSelectingHistory = false
                 }
-                store.showToast("已删除 \(ids.count) 条记录")
+                if removed > 0 {
+                    store.showToast("已删除 \(removed) 条记录")
+                }
             }
             Button("取消", role: .cancel) {}
         }
@@ -477,6 +478,17 @@ struct TrackingView: View {
             // unfavorite would otherwise delete items the user can't see.
             selectedFavoriteIDs.removeAll()
         }
+        .onChange(of: store.favorites.map(\.id)) { _, validIDs in
+            let validSet = Set(validIDs)
+            selectedFavoriteIDs.formIntersection(validSet)
+            if favoriteKindFilter != .all,
+               !store.favorites.contains(where: { favoriteKindFilter.matches($0) }) {
+                favoriteKindFilter = .all
+            }
+        }
+        .onChange(of: store.watchHistory.map(\.id)) { _, validIDs in
+            selectedHistoryIDs.formIntersection(Set(validIDs))
+        }
     }
 
     /// Badge counts in a single pass over the entries — no sorting,
@@ -490,7 +502,6 @@ struct TrackingView: View {
             case .wish: wish += 1
             case .watching: watching += 1
             case .watched: watched += 1
-            default: break
             }
         }
         var localWatching = 0
@@ -615,18 +626,16 @@ struct TrackingView: View {
         HStack(spacing: 8) {
             ForEach(FavoriteKindFilter.allCases) { kind in
                 let count = all.filter { kind.matches($0) }.count
-                if kind == .all || count > 0 {
+                if kind == .all || count > 0 || favoriteKindFilter == kind {
                     let isActive = favoriteKindFilter == kind
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            favoriteKindFilter = kind
-                        }
+                        favoriteKindFilter = kind
                     } label: {
                         HStack(spacing: 5) {
                             Text(kind.rawValue)
                             Text("\(count)")
                                 .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                .foregroundStyle(isActive ? LightsOutTheme.accent : LightsOutTheme.tertiaryText(for: scheme))
+                                .foregroundStyle(isActive ? LightsOutTheme.accentText(for: scheme) : LightsOutTheme.tertiaryText(for: scheme))
                                 .contentTransition(.numericText())
                         }
                         .font(.system(size: 12.5, weight: isActive ? .semibold : .medium))
@@ -715,16 +724,18 @@ struct TrackingView: View {
                 store.selectedMediaDetail = item
             }
         }
+        .allowsHitTesting(!isSelectingFavorites)
+        .padding(isSelectingFavorites ? 3 : 0)
         .overlay(alignment: .topTrailing) {
             if isSelectingFavorites {
                 selectionCheck(isSelected: isSelected)
-                    .padding(8)
+                    .padding(10)
                     .transition(.scale(scale: 0.6).combined(with: .opacity))
             }
         }
         .overlay {
             if isSelectingFavorites {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 17, style: .continuous)
                     .strokeBorder(isSelected ? LightsOutTheme.accent : Color.clear, lineWidth: 2)
                 Color.clear
                     .contentShape(Rectangle())
@@ -818,75 +829,82 @@ struct TrackingView: View {
         LazyVStack(spacing: 12) {
             ForEach(records) { record in
                 let isSelected = selectable && selectedHistoryIDs.contains(record.id)
-                Button {
-                    if selectable {
-                        withAnimation(LightsOutMotion.crisp) {
-                            if isSelected {
-                                selectedHistoryIDs.remove(record.id)
-                            } else {
-                                selectedHistoryIDs.insert(record.id)
-                            }
-                        }
-                    } else {
-                        withAnimation(.easeInOut(duration: 0.26)) {
-                            store.selectedMediaDetail = record.item
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 16) {
+                HStack(spacing: 12) {
+                    Button {
                         if selectable {
-                            selectionCheck(isSelected: isSelected)
-                                .transition(.scale(scale: 0.6).combined(with: .opacity))
-                        }
-                        PosterArtworkView(
-                            urlString: record.item.backdropURL ?? record.item.posterURL,
-                            title: record.item.title,
-                            subtitle: nil,
-                            palette: record.item.paletteSeed,
-                            isBackdrop: true
-                        )
-                        .frame(width: 148, height: 86)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7)
-                        )
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(record.item.title)
-                                .font(.system(size: 15.5, weight: .semibold))
-                                .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                                .lineLimit(1)
-
-                            Text(record.episodeTitle ?? record.item.kind.label)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                                .lineLimit(1)
-
-                            HStack(spacing: 10) {
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        Capsule().fill(LightsOutTheme.subtleCard(for: scheme))
-                                        Capsule()
-                                            .fill(LightsOutTheme.accentGradient())
-                                            .frame(width: max(6, geo.size.width * record.progress))
-                                    }
+                            withAnimation(LightsOutMotion.crisp) {
+                                if isSelected {
+                                    selectedHistoryIDs.remove(record.id)
+                                } else {
+                                    selectedHistoryIDs.insert(record.id)
                                 }
-                                .frame(width: 140, height: 4)
-
-                                Text(record.formattedProgress)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                            }
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.26)) {
+                                store.selectedMediaDetail = record.item
                             }
                         }
+                    } label: {
+                        HStack(spacing: 16) {
+                            if selectable {
+                                selectionCheck(isSelected: isSelected)
+                                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                            }
+                            PosterArtworkView(
+                                urlString: record.item.backdropURL ?? record.item.posterURL,
+                                title: record.item.title,
+                                subtitle: nil,
+                                palette: record.item.paletteSeed,
+                                isBackdrop: true
+                            )
+                            .frame(width: 148, height: 86)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(LightsOutTheme.cardBorder(for: scheme), lineWidth: 0.7)
+                            )
 
-                        Spacer()
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(record.item.title)
+                                    .font(.system(size: 15.5, weight: .semibold))
+                                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                                    .lineLimit(1)
 
-                        Text(record.lastWatchedAt.formatted(.relative(presentation: .named)))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                                Text(record.episodeTitle ?? record.item.kind.label)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                    .lineLimit(1)
 
-                        if !selectable {
+                                HStack(spacing: 10) {
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            Capsule().fill(LightsOutTheme.subtleCard(for: scheme))
+                                            if record.progress > 0 {
+                                                Capsule()
+                                                    .fill(LightsOutTheme.accentGradient())
+                                                    .frame(width: max(6, geo.size.width * min(max(record.progress, 0), 1)))
+                                            }
+                                        }
+                                    }
+                                    .frame(width: 140, height: 4)
+
+                                    Text(record.formattedProgress)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                                }
+                            }
+
+                            Spacer()
+
+                            Text(record.lastWatchedAt.formatted(.relative(presentation: .named)))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if !selectable {
                         Button {
                             withAnimation(LightsOutMotion.crisp) {
                                 store.removeHistory(id: record.id)
@@ -901,47 +919,47 @@ struct TrackingView: View {
                         .buttonStyle(.plain)
                         .help("删除这条观看记录")
                         .accessibilityLabel("删除《\(record.item.title)》的观看记录")
-                        }
                     }
-                    .padding(12)
-                    .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(isSelected ? LightsOutTheme.accent : LightsOutTheme.cardBorder(for: scheme), lineWidth: isSelected ? 1.6 : 0.7)
-                    )
-                    .animation(LightsOutMotion.crisp, value: isSelected)
                 }
-                .buttonStyle(.plain)
+                .padding(12)
+                .background(LightsOutTheme.elevatedCard(for: scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(isSelected ? LightsOutTheme.accent : LightsOutTheme.cardBorder(for: scheme), lineWidth: isSelected ? 1.6 : 0.7)
+                )
+                .animation(LightsOutMotion.crisp, value: isSelected)
                 .contextMenu {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.26)) {
-                            store.selectedMediaDetail = record.item
+                    if !selectable {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.26)) {
+                                store.selectedMediaDetail = record.item
+                            }
+                        } label: {
+                            Label("继续播放", systemImage: "play.fill")
                         }
-                    } label: {
-                        Label("继续播放", systemImage: "play.fill")
-                    }
-                    Button {
-                        store.toggleFavorite(record.item)
-                    } label: {
-                        Label(
-                            store.isFavorite(record.item) ? "取消收藏" : "收藏",
-                            systemImage: store.isFavorite(record.item) ? "bookmark.slash" : "bookmark"
-                        )
-                    }
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(record.item.title, forType: .string)
-                        store.showToast("已复制片名")
-                    } label: {
-                        Label("复制片名", systemImage: "doc.on.doc")
-                    }
-                    Divider()
-                    Button(role: .destructive) {
-                        withAnimation(LightsOutMotion.crisp) {
-                            store.removeHistory(id: record.id)
+                        Button {
+                            store.toggleFavorite(record.item)
+                        } label: {
+                            Label(
+                                store.isFavorite(record.item) ? "取消收藏" : "收藏",
+                                systemImage: store.isFavorite(record.item) ? "bookmark.slash" : "bookmark"
+                            )
                         }
-                    } label: {
-                        Label("删除记录", systemImage: "trash")
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(record.item.title, forType: .string)
+                            store.showToast("已复制片名")
+                        } label: {
+                            Label("复制片名", systemImage: "doc.on.doc")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            withAnimation(LightsOutMotion.crisp) {
+                                store.removeHistory(id: record.id)
+                            }
+                        } label: {
+                            Label("删除记录", systemImage: "trash")
+                        }
                     }
                 }
             }

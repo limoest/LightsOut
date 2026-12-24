@@ -26,16 +26,36 @@ struct MediaDetailSheet: View {
     /// Line ids whose share listing hit the parse cap, so the episode
     /// list may be incomplete and should say so quietly.
     @State private var truncatedLineIDs: Set<String> = []
+    @State private var isCheckingLines: Bool = false
+    @State private var checkLinesTask: Task<Void, Never>?
+    @State private var showHiddenDeadLines: Bool = false
     @State private var measuredContentHeight: CGFloat?
 
     private let metadataService = MetadataService()
     private let doubanService = DoubanService()
 
+    private var visibleLines: [MediaSourceLine] {
+        if showHiddenDeadLines {
+            return item.sourceLines
+        }
+        return item.sourceLines.filter { line in
+            guard let url = line.shareURL else { return true }
+            return !store.invalidShareURLs.contains(url)
+        }
+    }
+
+    private var hiddenDeadCount: Int {
+        item.sourceLines.filter { line in
+            guard let url = line.shareURL else { return false }
+            return store.invalidShareURLs.contains(url)
+        }.count
+    }
+
     private var activeLine: MediaSourceLine? {
-        if let selectedLineID, let found = item.sourceLines.first(where: { $0.id == selectedLineID }) {
+        if let selectedLineID, let found = visibleLines.first(where: { $0.id == selectedLineID }) {
             return found
         }
-        return item.sourceLines.first
+        return visibleLines.first
     }
 
     private var activeEpisodes: [MediaEpisode] {
@@ -228,16 +248,23 @@ struct MediaDetailSheet: View {
                     shareTokensByLine[line.id] = (pwdID, stoken)
                 }
             }
-            // Reopen on the line the user last watched from, when known.
+            // Reopen on the line the user last watched from, when still visible.
             if let lastLineID = historyRecord?.sourceLineID,
-               item.sourceLines.contains(where: { $0.id == lastLineID }) {
+               visibleLines.contains(where: { $0.id == lastLineID }) {
                 selectedLineID = lastLineID
             } else {
-                selectedLineID = item.sourceLines.first?.id
+                selectedLineID = visibleLines.first?.id
             }
+        }
+        .onDisappear {
+            checkLinesTask?.cancel()
+            checkLinesTask = nil
         }
         .task(id: item.id) {
             await loadDoubanDetailIfNeeded()
+            if (item.posterURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true), !item.isDemo {
+                await scrapePoster(silent: true)
+            }
         }
     }
 
@@ -250,9 +277,7 @@ struct MediaDetailSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 16) {
-                if hasWidescreenBackdrop {
-                    actionButtonsRow
-                }
+                actionButtonsRow
 
                 overviewCard
 
@@ -314,12 +339,9 @@ struct MediaDetailSheet: View {
         HStack(alignment: .center, spacing: 22) {
             posterThumbnail(width: 138, height: 202)
 
-            VStack(alignment: .leading, spacing: 14) {
-                metadataHeaderStack
-                actionButtonsRow
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.trailing, 26)
+            metadataHeaderStack
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 26)
         }
         .padding(.horizontal, 26)
         .padding(.top, 26)
@@ -415,7 +437,7 @@ struct MediaDetailSheet: View {
                     } else if let line = activeLine, line.provider != .quark, activeEpisodes.isEmpty, line.shareURL != nil {
                         Image(systemName: "arrow.up.right")
                     } else {
-                        Image(systemName: item.sourceLines.isEmpty ? "magnifyingglass" : "play.fill")
+                        Image(systemName: activeLine == nil ? "magnifyingglass" : "play.fill")
                     }
                     Text(primaryButtonTitle)
                         .font(.system(size: 13.5, weight: .semibold))
@@ -549,14 +571,70 @@ struct MediaDetailSheet: View {
     private var sourceLinesSection: some View {
         if !item.sourceLines.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                Text("网盘线路（\(item.sourceLines.count)）")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
+                HStack(spacing: 10) {
+                    Text("网盘线路（\(visibleLines.count)）")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
 
+                    if hiddenDeadCount > 0 {
+                        Button {
+                            showHiddenDeadLines.toggle()
+                            if let id = selectedLineID, !visibleLines.contains(where: { $0.id == id }) {
+                                selectedLineID = visibleLines.first?.id
+                            } else if selectedLineID == nil {
+                                selectedLineID = visibleLines.first?.id
+                            }
+                        } label: {
+                            Text(showHiddenDeadLines ? "隐藏失效（\(hiddenDeadCount)）" : "已过滤 \(hiddenDeadCount) 条失效")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.68))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.10), in: .capsule)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer()
+
+                    if item.sourceLines.contains(where: { $0.provider == .quark && $0.shareURL != nil }) {
+                        Button {
+                            checkLinesTask?.cancel()
+                            checkLinesTask = Task { await checkBatchShareLines() }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isCheckingLines {
+                                    ProgressView().controlSize(.mini).tint(.white)
+                                } else {
+                                    Image(systemName: "checkmark.shield")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                Text(isCheckingLines ? "检测中…" : "过滤失效")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(Color.white.opacity(0.14), in: .capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isCheckingLines)
+                        .help("轻量检测前 12 条夸克分享链接，自动过滤失效/取消分享的线路")
+                    }
+                }
+
+                if visibleLines.isEmpty {
+                    Text("当前所有线路都已失效，可尝试换个关键词重新搜索。")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.orange.opacity(0.92))
+                        .padding(.vertical, 6)
+                } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
-                        ForEach(item.sourceLines) { line in
+                        ForEach(visibleLines) { line in
                             let active = activeLine?.id == line.id
+                            let isDead = line.shareURL.map { store.invalidShareURLs.contains($0) } ?? false
+                            let isVerified = line.shareURL.map { store.verifiedShareURLs.contains($0) } ?? false
                             Button {
                                 // Supersede any in-flight parse of the previous line so
                                 // its result can't auto-play or overwrite this line's state.
@@ -577,15 +655,26 @@ struct MediaDetailSheet: View {
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(line.provider.accentColor, in: .capsule)
+                                            .background(isDead ? Color.gray : line.provider.accentColor, in: .capsule)
                                         Text(line.sourceName)
                                             .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(.white.opacity(isDead ? 0.45 : 1))
                                             .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        if isVerified {
+                                            Circle()
+                                                .fill(Color.green)
+                                                .frame(width: 6, height: 6)
+                                                .help("已验证有效")
+                                        } else if isDead {
+                                            Text("失效")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                                .foregroundStyle(.red.opacity(0.9))
+                                        }
                                     }
                                     Text(line.title)
                                         .font(.system(size: 11))
-                                        .foregroundStyle(.white.opacity(0.75))
+                                        .foregroundStyle(.white.opacity(isDead ? 0.35 : 0.75))
                                         .lineLimit(1)
                                 }
                                 .frame(width: 210, alignment: .leading)
@@ -603,6 +692,7 @@ struct MediaDetailSheet: View {
                             .disabled(isStartingPlay)
                         }
                     }
+                }
                 }
             }
         }
@@ -804,12 +894,30 @@ struct MediaDetailSheet: View {
                 doubanMetaLine = cardSubtitle
             }
         }
+        // Persist Douban synopsis/metadata back to any saved copy in watch history / favorites.
+        if detail.intro != nil || detail.rating != nil || detail.year != nil || !detail.genres.isEmpty {
+            store.applyMetadata(
+                MetadataMatch(
+                    tmdbID: item.tmdbID,
+                    title: item.title,
+                    year: detail.year,
+                    rating: detail.rating,
+                    overview: detail.intro,
+                    posterURL: nil,
+                    backdropURL: nil,
+                    genres: detail.genres,
+                    kind: item.kind
+                ),
+                to: item.id
+            )
+        }
     }
 
     private var primaryButtonTitle: String {
         if isParsingLine { return "解析网盘中…" }
         if isStartingPlay { return "准备播放…" }
         if item.sourceLines.isEmpty { return "去搜索网盘资源" }
+        if activeLine == nil { return "重新搜索资源" }
         if let line = activeLine, line.provider != .quark, activeEpisodes.isEmpty, line.shareURL != nil {
             return "打开\(line.provider.displayName)链接"
         }
@@ -844,16 +952,19 @@ struct MediaDetailSheet: View {
         }
     }
 
-    private func scrapePoster() async {
-        isScraping = true
-        defer { isScraping = false }
+    private func scrapePoster(silent: Bool = false) async {
+        if !silent { isScraping = true }
+        defer { if !silent { isScraping = false } }
         let cred = store.activeMetadataCredential()
-        if let match = await metadataService.scrapeMetadata(
+        if let match = await metadataService.scrapeBestMatch(
             title: item.title,
+            subtitle: item.subtitle,
+            episodeTitle: historyRecord?.episodeTitle,
             year: item.year,
             mode: store.settings.metadataMode,
             tmdbAPIKey: cred.apiKey,
-            proxyURL: cred.proxyURL
+            proxyURL: cred.proxyURL,
+            requirePoster: silent
         ) {
             item.posterURL = match.posterURL ?? item.posterURL
             item.backdropURL = match.backdropURL ?? item.backdropURL
@@ -863,11 +974,9 @@ struct MediaDetailSheet: View {
             item.tmdbID = match.tmdbID ?? item.tmdbID
             if !match.genres.isEmpty { item.genres = match.genres }
             item.isDemo = false
-            if let favIdx = store.favorites.firstIndex(where: { $0.id == item.id }) {
-                store.favorites[favIdx] = item
-            }
-            store.showToast("已更新海报与简介")
-        } else {
+            store.applyMetadata(match, to: item.id)
+            if !silent { store.showToast("已更新海报与简介") }
+        } else if !silent {
             store.showToast("未找到更匹配的影视信息", isError: true)
         }
     }
@@ -906,6 +1015,7 @@ struct MediaDetailSheet: View {
                 )
             }
             // Keyed by line id, so caching is safe even if the user has moved on.
+            store.verifiedShareURLs.insert(shareURL)
             parsedEpisodesByLine[line.id] = episodes
             shareTokensByLine[line.id] = (listing.pwdID, listing.stoken)
             if listing.truncated {
@@ -914,14 +1024,91 @@ struct MediaDetailSheet: View {
                 truncatedLineIDs.remove(line.id)
             }
             guard generation == parseGeneration,
-                  selectedLineID == nil || selectedLineID == line.id else { return }
+                  activeLine?.id == line.id else { return }
             if autoPlayFirst, let target = matchedEpisode(in: episodes) ?? episodes.first {
                 await playEpisode(target)
             }
         } catch {
             guard generation == parseGeneration,
-                  selectedLineID == nil || selectedLineID == line.id else { return }
-            statusError = AppStore.friendlyErrorMessage(error.localizedDescription)
+                  activeLine?.id == line.id else { return }
+            let friendly = AppStore.friendlyErrorMessage(error.localizedDescription)
+            if AppStore.isDeadShareError(error.localizedDescription) || AppStore.isDeadShareError(friendly) {
+                store.invalidShareURLs.insert(shareURL)
+                statusError = "该线路已失效，已自动隐藏（剩余 \(visibleLines.count) 条）"
+                selectedLineID = visibleLines.first?.id
+            } else {
+                statusError = friendly
+            }
+        }
+    }
+
+    /// Checks up to 12 unchecked Quark share lines (3 at a time to stay
+    /// polite and avoid rate limiting), hiding dead links and focusing the
+    /// first confirmed-working line.
+    private func checkBatchShareLines() async {
+        guard let cookie = store.quarkCookie, !cookie.isEmpty else {
+            store.showToast("请先登录网盘账号", isError: true)
+            store.isQuarkLoginPresented = true
+            return
+        }
+        let candidates = item.sourceLines.filter { line in
+            guard line.provider == .quark, let url = line.shareURL else { return false }
+            return !store.invalidShareURLs.contains(url) && !store.verifiedShareURLs.contains(url)
+        }.prefix(12)
+        guard !candidates.isEmpty else {
+            store.showToast("没有待检测的夸克线路")
+            return
+        }
+
+        isCheckingLines = true
+        defer { isCheckingLines = false }
+        var deadFound = 0
+        var aliveFound = 0
+        var firstAliveID: String?
+
+        let list = Array(candidates)
+        var index = 0
+        while index < list.count {
+            guard !Task.isCancelled else { return }
+            let chunk = Array(list[index..<min(index + 3, list.count)])
+            index += 3
+            await withTaskGroup(of: (String, String, Bool?).self) { group in
+                for line in chunk {
+                    guard let url = line.shareURL else { continue }
+                    let passcode = line.passcode
+                    let lineID = line.id
+                    group.addTask {
+                        let alive = await QuarkClient.shared.checkShareAlive(
+                            urlString: url,
+                            passcode: passcode,
+                            cookie: cookie
+                        )
+                        return (lineID, url, alive)
+                    }
+                }
+                for await (lineID, url, alive) in group {
+                    if alive == true {
+                        store.verifiedShareURLs.insert(url)
+                        aliveFound += 1
+                        if firstAliveID == nil { firstAliveID = lineID }
+                    } else if alive == false {
+                        store.invalidShareURLs.insert(url)
+                        deadFound += 1
+                    }
+                }
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+        if let firstAliveID {
+            selectedLineID = firstAliveID
+            statusError = nil
+            store.showToast("检测完成：\(aliveFound) 条有效，已过滤 \(deadFound) 条失效")
+        } else if deadFound > 0 {
+            selectedLineID = visibleLines.first?.id
+            store.showToast("这批 \(deadFound) 条均已失效，已隐藏；可再点「过滤失效」检测下一批", isError: true)
+        } else {
+            store.showToast("未能确认线路状态，可能网络波动或被限流", isError: true)
         }
     }
 

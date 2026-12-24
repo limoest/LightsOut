@@ -119,9 +119,11 @@ struct SpotlightSearchOverlay: View {
                             query = ""
                             results = []
                             searchErrors = []
+                            selectedFilter = "全部"
                             hasSearched = false
                             selectedIndex = nil
                             lastSubmittedQuery = ""
+                            isFieldFocused = true
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 16))
@@ -231,36 +233,39 @@ struct SpotlightSearchOverlay: View {
                 // Filter chips when showing results
                 if !results.isEmpty {
                     VStack(spacing: 0) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(filters, id: \.self) { chip in
-                                let active = selectedFilter == chip
-                                Button {
-                                    withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp) {
-                                        selectedFilter = chip
-                                        selectedIndex = filteredResults.isEmpty ? nil : 0
+                    HStack(spacing: 10) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(filters, id: \.self) { chip in
+                                    let active = selectedFilter == chip
+                                    Button {
+                                        withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp) {
+                                            selectedFilter = chip
+                                            selectedIndex = filteredResults.isEmpty ? nil : 0
+                                        }
+                                        isFieldFocused = true
+                                    } label: {
+                                        Text(chip)
+                                            .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                            .foregroundStyle(active ? .white : LightsOutTheme.secondaryText(for: scheme))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                active ? LightsOutTheme.accent : LightsOutTheme.subtleCard(for: scheme),
+                                                in: .capsule
+                                            )
                                     }
-                                } label: {
-                                    Text(chip)
-                                        .font(.system(size: 12, weight: active ? .semibold : .medium))
-                                        .foregroundStyle(active ? .white : LightsOutTheme.secondaryText(for: scheme))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 5)
-                                        .background(
-                                            active ? LightsOutTheme.accent : LightsOutTheme.subtleCard(for: scheme),
-                                            in: .capsule
-                                        )
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
-                            Spacer()
-                            Text("共 \(filteredResults.count) 条")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                            .padding(.vertical, 10)
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
+                        Text("共 \(filteredResults.count) 条")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                            .fixedSize()
                     }
+                    .padding(.horizontal, 18)
                     Divider().opacity(0.35)
                     }
                     .transition(.opacity.combined(with: .offset(y: -6)))
@@ -306,46 +311,48 @@ struct SpotlightSearchOverlay: View {
                     .frame(maxHeight: 420)
                     .transition(.opacity)
                 } else if hasSearched {
-                    VStack(spacing: 12) {
-                        if !searchErrors.isEmpty {
-                            searchErrorBanner
-                                .padding(.bottom, 8)
-                        }
-                        Spacer(minLength: 0)
-                        VStack(spacing: 10) {
-                            Image(systemName: store.settings.searchSources.filter(\.isEnabled).isEmpty ? "tray" : "magnifyingglass")
-                                .font(.system(size: 32))
-                                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
-                            if store.settings.searchSources.filter(\.isEnabled).isEmpty {
-                                Text("尚未配置搜索源")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                                Text("你可以直接粘贴夸克分享链接立即解析，或前往「我的 → 搜索」添加第三方聚合 / CMS 接口。")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                                    .multilineTextAlignment(.center)
-                                    .frame(maxWidth: 420)
-                                Button("去添加搜索源") {
-                                    dismiss()
-                                    withAnimation(.easeInOut(duration: 0.24)) {
-                                        store.selectedTab = .settings
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(LightsOutTheme.accent)
-                                .padding(.top, 4)
-                            } else {
-                                Text("没有找到匹配的资源")
-                                    .font(.system(size: 14.5, weight: .semibold))
-                                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                                Text("可以换个关键词，或尝试切换到「全部」筛选。")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            if !searchErrors.isEmpty {
+                                searchErrorBanner
+                                    .padding(.bottom, 8)
                             }
+                            VStack(spacing: 10) {
+                                Image(systemName: store.settings.searchSources.filter(\.isEnabled).isEmpty ? "tray" : "magnifyingglass")
+                                    .font(.system(size: 32))
+                                    .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                                if store.settings.searchSources.filter(\.isEnabled).isEmpty {
+                                    Text("尚未配置搜索源")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                                    Text("你可以直接粘贴夸克分享链接立即解析，或前往「我的 → 搜索」添加第三方聚合 / CMS 接口。")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                        .multilineTextAlignment(.center)
+                                        .frame(maxWidth: 420)
+                                    Button("去添加搜索源") {
+                                        dismiss()
+                                        withAnimation(.easeInOut(duration: 0.24)) {
+                                            store.selectedTab = .settings
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(LightsOutTheme.accent)
+                                    .padding(.top, 4)
+                                } else {
+                                    Text("没有找到匹配的资源")
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                                    Text("可以换个关键词，或尝试切换到「全部」筛选。")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                }
+                            }
+                            .padding(.vertical, searchErrors.isEmpty ? 64 : 24)
+                            .frame(maxWidth: .infinity)
                         }
-                        Spacer(minLength: 0)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 320, maxHeight: 360)
+                    .frame(maxWidth: .infinity, minHeight: 280, maxHeight: 380)
                     .transition(.opacity)
                 } else {
                     ScrollView {
@@ -647,6 +654,7 @@ struct SpotlightSearchOverlay: View {
         isSearching = true
         hasSearched = true
         searchErrors = []
+        selectedFilter = "全部"
         selectedIndex = nil
         lastSubmittedQuery = trimmed
         let targetSources = activeSearchSources
@@ -710,10 +718,11 @@ struct SpotlightSearchOverlay: View {
             if hasSearched && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 submitQuery()
             }
+            isFieldFocused = true
         } label: {
             Text(title)
                 .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? LightsOutTheme.accent : LightsOutTheme.secondaryText(for: scheme))
+                .foregroundStyle(active ? LightsOutTheme.accentText(for: scheme) : LightsOutTheme.secondaryText(for: scheme))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(
@@ -828,7 +837,8 @@ struct SpotlightSearchOverlay: View {
     private func openResult(_ result: NetdiskResult) {
         cancelParse()
         let grouped = results.filter { $0.cleanTitle.caseInsensitiveCompare(result.cleanTitle) == .orderedSame }
-        let lines = (grouped.isEmpty ? [result] : grouped).map { res in
+        let ordered = [result] + grouped.filter { $0.id != result.id }
+        let lines = ordered.map { res in
             MediaSourceLine(
                 id: res.id,
                 title: res.title,

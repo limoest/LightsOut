@@ -31,7 +31,7 @@ struct OnboardingSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: isUpdateMode ? "sparkles" : "lightswitch.off")
                         .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(LightsOutTheme.accentBright)
+                        .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                     Text(isUpdateMode ? "版本更新 v\(AppVersionInfo.currentVersion)" : "欢迎使用关灯 v\(AppVersionInfo.currentVersion)")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
@@ -143,7 +143,7 @@ struct OnboardingSheet: View {
         .frame(width: 680, height: 568)
         .background(LightsOutTheme.canvas(for: scheme))
         .environment(\.colorScheme, scheme)
-        .preferredColorScheme(scheme)
+        .preferredColorScheme(store.settings.appearance.colorScheme)
     }
 
     // MARK: - Step 0: Welcome & Theme
@@ -192,7 +192,7 @@ struct OnboardingSheet: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("本次更新亮点")
                         .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(LightsOutTheme.accent)
+                        .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                     ForEach(AppVersionInfo.releaseNotes, id: \.self) { note in
                         HStack(alignment: .top, spacing: 8) {
                             Circle().fill(LightsOutTheme.accent).frame(width: 5, height: 5).padding(.top, 6)
@@ -227,11 +227,16 @@ struct OnboardingSheet: View {
             ) {
                 Button(store.hasQuarkCookie ? "已登录" : "立即登录") {
                     onFinish()
-                    store.isQuarkLoginPresented = true
+                    // Let the onboarding sheet finish dismissing before presenting the login sheet.
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(320))
+                        store.isQuarkLoginPresented = true
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(CloudDriveProvider.quark.accentColor)
                 .controlSize(.small)
+                .disabled(store.hasQuarkCookie)
             }
 
             guideCard(
@@ -359,12 +364,12 @@ struct OnboardingSheet: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text("v\(AppVersionInfo.currentVersion) 更新内容")
                     .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(LightsOutTheme.accent)
+                    .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                 ForEach(AppVersionInfo.releaseNotes, id: \.self) { note in
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 11.5))
-                            .foregroundStyle(LightsOutTheme.accent)
+                            .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                             .padding(.top, 2)
                         Text(note)
                             .font(.system(size: 12))
@@ -451,7 +456,7 @@ struct OnboardingSheet: View {
                 Link(destination: externalURL) {
                     Label(externalLabel, systemImage: "arrow.up.right")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(LightsOutTheme.accent)
+                        .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(LightsOutTheme.accent.opacity(0.12), in: .capsule)

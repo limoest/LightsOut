@@ -20,6 +20,7 @@ struct HomeView: View {
     /// so the empty states don't flash on first appearance.
     @State private var hasAttemptedDoubanLoad: Bool = false
     @State private var hasAttemptedTrendingLoad: Bool = false
+    @State private var attemptedHistoryPosterIDs: Set<String> = []
     @Namespace private var doubanHotNS
 
     private let metadataService = MetadataService()
@@ -62,11 +63,15 @@ struct HomeView: View {
         (store.isRefreshingHome || !hasAttemptedTrendingLoad) && showcaseItems.isEmpty
     }
 
+    private var hasConfiguredTMDB: Bool {
+        _ = store.secretsRevision
+        return store.settings.metadataMode == .tmdb && !store.activeMetadataCredential().apiKey.isEmpty
+    }
+
     private var isLoadingHero: Bool {
         // Trending only counts when TMDB is actually configured; otherwise
         // hasAttemptedTrendingLoad never flips and the skeleton would stick.
-        let trendingPending = store.settings.metadataMode == .tmdb
-            && !store.tmdbAPIKey.isEmpty && !hasAttemptedTrendingLoad
+        let trendingPending = hasConfiguredTMDB && !hasAttemptedTrendingLoad
         return heroItems.isEmpty && (!hasAttemptedDoubanLoad || trendingPending)
     }
 
@@ -121,9 +126,7 @@ struct HomeView: View {
                                 }
                             }
                             .font(.system(size: 12.5, weight: .medium))
-                            // Accent orange is too light on the light canvas
-                            // (~1.95:1); use the deep-orange variant there.
-                            .foregroundStyle(scheme == .dark ? LightsOutTheme.accent : Color(red: 0.82, green: 0.41, blue: 0.04))
+                            .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                             .buttonStyle(.plain)
                             .help("在追剧页查看全部观看历史")
                         }
@@ -252,7 +255,7 @@ struct HomeView: View {
                                 ? "开启 TMDB 模式后自动更新真实电影与剧集榜单"
                                 : "由你配置的 TMDB 接口实时加载"
                         ) {
-                            if store.settings.metadataMode == .tmdb && !store.tmdbAPIKey.isEmpty {
+                            if hasConfiguredTMDB {
                                 Button {
                                     Task { await refreshTrending() }
                                 } label: {
@@ -291,7 +294,7 @@ struct HomeView: View {
                             }
                         }
                         .padding(.horizontal, 32)
-                    } else if store.settings.metadataMode == .tmdb && !store.tmdbAPIKey.isEmpty {
+                    } else if hasConfiguredTMDB {
                         // TMDB is configured but returned nothing (or is
                         // still loading): show a real state instead of
                         // silently dropping the whole section.
@@ -320,11 +323,14 @@ struct HomeView: View {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: isLoadingHero)
         }
         .ignoresSafeArea(edges: .top)
-        .task(id: "\(store.settings.metadataMode.rawValue)-\(store.tmdbAPIKey.count)-\(store.settings.metadataProxyURL)") {
+        .task(id: trendingReloadKey) {
             await refreshTrending()
         }
         .task {
             await refreshDoubanHot(force: false)
+        }
+        .task(id: missingHistoryPosterKey) {
+            await backfillHistoryPostersIfNeeded()
         }
     }
 
@@ -480,6 +486,13 @@ struct HomeView: View {
         .padding(.horizontal, 32)
     }
 
+    private var trendingReloadKey: String {
+        let endpointSig = store.settings.metadataEndpoints
+            .map { "\($0.id.uuidString)\($0.isEnabled)\($0.baseURL)" }
+            .joined(separator: "|")
+        return "\(store.settings.metadataMode.rawValue)-\(store.secretsRevision)-\(store.settings.metadataProxyURL)-\(endpointSig)"
+    }
+
     private func refreshTrending() async {
         let cred = store.activeMetadataCredential()
         guard store.settings.metadataMode == .tmdb, !cred.apiKey.isEmpty else {
@@ -487,32 +500,69 @@ struct HomeView: View {
             return
         }
         store.isRefreshingHome = true
+        defer { store.isRefreshingHome = false }
         let items = await metadataService.fetchHomeTrending(
             mode: store.settings.metadataMode,
             tmdbAPIKey: cred.apiKey,
             proxyURL: cred.proxyURL
         )
+        guard !Task.isCancelled else { return }
         store.homeBackdropItems = items
-        store.isRefreshingHome = false
         hasAttemptedTrendingLoad = true
         prefetchHomeArtwork()
     }
 
     private func refreshDoubanHot(force: Bool) async {
+        guard !store.isRefreshingDoubanHot else { return }
         if !force && !store.doubanHotMovies.isEmpty && !store.doubanHotTV.isEmpty {
             hasAttemptedDoubanLoad = true
             prefetchHomeArtwork()
             return
         }
         store.isRefreshingDoubanHot = true
+        defer { store.isRefreshingDoubanHot = false }
         async let movies = doubanService.fetchHotCollection(isTV: false, count: 18)
         async let tvShows = doubanService.fetchHotCollection(isTV: true, count: 18)
         let (m, t) = await (movies, tvShows)
+        guard !Task.isCancelled else { return }
         if !m.isEmpty { store.doubanHotMovies = m }
         if !t.isEmpty { store.doubanHotTV = t }
-        store.isRefreshingDoubanHot = false
         hasAttemptedDoubanLoad = true
         prefetchHomeArtwork()
+    }
+
+    private var missingHistoryPosterKey: String {
+        store.watchHistory.prefix(10)
+            .map(\.id)
+            .joined(separator: ",")
+    }
+
+    /// Silently fetches missing posters for the "继续观看" row (once per
+    /// item per session) so search/netdisk records stop showing placeholders.
+    private func backfillHistoryPostersIfNeeded() async {
+        let missing = store.watchHistory.prefix(10).filter {
+            ($0.item.posterURL ?? "").isEmpty && !attemptedHistoryPosterIDs.contains($0.id) && !$0.item.isDemo
+        }
+        guard !missing.isEmpty else { return }
+        let cred = store.activeMetadataCredential()
+        for record in missing {
+            guard !Task.isCancelled else { return }
+            let match = await metadataService.scrapeBestMatch(
+                title: record.item.title,
+                subtitle: record.item.subtitle,
+                episodeTitle: record.episodeTitle,
+                year: record.item.year,
+                mode: store.settings.metadataMode,
+                tmdbAPIKey: cred.apiKey,
+                proxyURL: cred.proxyURL,
+                requirePoster: true
+            )
+            guard !Task.isCancelled else { return }
+            attemptedHistoryPosterIDs.insert(record.id)
+            if let match {
+                store.applyMetadata(match, to: record.id)
+            }
+        }
     }
 }
 

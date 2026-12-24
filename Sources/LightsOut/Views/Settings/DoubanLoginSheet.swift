@@ -6,15 +6,16 @@ struct DoubanLoginSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
-    @State private var webView = WKWebView(frame: .zero)
+    @State private var webView: WKWebView?
     @State private var isChecking: Bool = false
     @State private var statusMessage: String = "请在下方登录豆瓣账号（本机只读同步「想看 / 在看 / 看过」全部影视），完成后点击右上角「完成并同步」。"
+    @State private var sheetSize: CGSize = Self.initialSheetSize()
 
-    /// 相对主窗口尺寸：大窗口 860×620，小窗口留 64 边距不溢出。
-    private var sheetSize: CGSize {
-        let window = NSApp.keyWindow ?? NSApp.mainWindow
-        let w = window?.frame.width ?? 1024
-        let h = window?.frame.height ?? 800
+    /// 相对宿主主窗口尺寸（一次性计算，避免打开后 keyWindow 变成 Sheet 自身导致持续缩小）。
+    private static func initialSheetSize() -> CGSize {
+        let host = NSApp.keyWindow?.sheetParent ?? NSApp.mainWindow ?? NSApp.keyWindow
+        let w = host?.frame.width ?? 1024
+        let h = host?.frame.height ?? 800
         return CGSize(width: max(320, min(860, w - 64)), height: max(320, min(620, h - 64)))
     }
 
@@ -46,19 +47,24 @@ struct DoubanLoginSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(LightsOutTheme.accent)
-                .disabled(isChecking)
+                .disabled(isChecking || webView == nil)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
 
             Divider()
 
-            DoubanWebViewContainer(webView: webView)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let webView {
+                DoubanWebViewContainer(webView: webView)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .frame(width: sheetSize.width, height: sheetSize.height)
-        .onAppear {
-            Task { await prepareAndLoadLoginPage() }
+        .task {
+            await prepareAndLoadLoginPage()
         }
     }
 
@@ -69,13 +75,17 @@ struct DoubanLoginSheet: View {
         if !store.hasDoubanCookie {
             await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: "douban.com")
         }
+        guard !Task.isCancelled else { return }
+        let wv = webView ?? WKWebView(frame: .zero)
+        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        if webView == nil { webView = wv }
         if let url = URL(string: "https://accounts.douban.com/passport/login") {
-            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-            webView.load(URLRequest(url: url))
+            wv.load(URLRequest(url: url))
         }
     }
 
     private func finishAndSync() async {
+        guard let webView else { return }
         isChecking = true
         defer { isChecking = false }
 

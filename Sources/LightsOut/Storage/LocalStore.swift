@@ -56,6 +56,9 @@ final class AppStore {
     var danmakuAppSecret: String = ""
     var openSubtitlesAPIKey: String = ""
     var assrtAPIKey: String = ""
+    /// Monotonically incremented on any secret/cookie mutation so SwiftUI
+    /// views reading Keychain-backed helpers react immediately.
+    private(set) var secretsRevision: Int = 0
 
     // Dynamic home showcase items (populated from TMDB when configured, or clean demo cards)
     var homeBackdropItems: [MediaItem] = []
@@ -67,15 +70,26 @@ final class AppStore {
     // Shared quick search query handoff
     var pendingSearchQuery: String = ""
 
+    // Session cache of Quark share URLs known to be expired/cancelled/deleted
+    var invalidShareURLs: Set<String> = []
+    var verifiedShareURLs: Set<String> = []
+
+    static func isDeadShareError(_ message: String) -> Bool {
+        let needles = ["分享不存在", "分享地址已失效", "好友已取消", "已取消了分享", "已失效", "链接已失效", "404"]
+        return needles.contains { message.contains($0) }
+    }
+
     private let fileURL: URL
     /// Serial queue for encoding + writing state off the main thread.
     /// FIFO order guarantees an older snapshot never overwrites a newer one.
     private let saveQueue = DispatchQueue(label: "com.lightsout.state-save", qos: .utility)
     private var saveTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
-    /// Episodes whose playable resolutions were already prefetched this
-    /// session, so progress ticks don't re-trigger the warm-up.
-    private var prefetchedEpisodeIDs: Set<String> = []
+    private var suppressAutoSave: Bool = false
+    private var pendingICloudSync: Bool = false
+    /// Episodes whose playable resolutions were prefetched, keyed by
+    /// `"\(episodeID)|\(preferHighest)"` with timestamp for TTL expiry.
+    private var prefetchedEpisodes: [String: Date] = [:]
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -97,6 +111,14 @@ final class AppStore {
 
         reloadSecretsFromKeychain()
         seedEditableEndpointsIfNeeded()
+        Task { [weak self] in
+            await QuarkClient.shared.setCookieRefreshHandler { refreshed in
+                Task { @MainActor [weak self] in
+                    guard let self, self.hasQuarkCookie else { return }
+                    self.saveQuarkCookie(refreshed)
+                }
+            }
+        }
 
         let currentVersion = AppVersionInfo.currentVersion
         if let lastSeen = settings.lastSeenVersion {
@@ -131,8 +153,10 @@ final class AppStore {
                Date().timeIntervalSince(last) < 24 * 60 * 60 {
                 return
             }
-            defaults.set(Date(), forKey: key)
-            await self.checkForUpdates(silent: true)
+            let succeeded = await self.checkForUpdates(silent: true)
+            if succeeded {
+                defaults.set(Date(), forKey: key)
+            }
         }
     }
 
@@ -160,8 +184,9 @@ final class AppStore {
     private static let skippedUpdateVersionKey = "skippedUpdateVersion"
     private static let promptedUpdateVersionKey = "promptedUpdateVersion"
 
-    func checkForUpdates(silent: Bool = false) async {
-        guard !isCheckingUpdate else { return }
+    @discardableResult
+    func checkForUpdates(silent: Bool = false) async -> Bool {
+        guard !isCheckingUpdate else { return false }
         isCheckingUpdate = true
         defer { isCheckingUpdate = false }
         let outcome = await UpdateChecker().checkLatest()
@@ -186,18 +211,22 @@ final class AppStore {
                 isUpdateBannerPresented = false
                 isUpdateNotesPresented = true
             }
+            return true
         case let .upToDate(current):
             if !silent {
                 showToast("已是最新版本 v\(current)")
             }
+            return true
         case .noReleasePublished:
             if !silent {
                 showToast("GitHub 仓库尚未发布正式版本")
             }
+            return true
         case let .failed(msg):
             if !silent {
                 showToast("检查更新失败：\(msg)", isError: true)
             }
+            return false
         }
     }
 
@@ -229,12 +258,14 @@ final class AppStore {
         danmakuAppSecret = all[KeychainStore.Key.danmakuAppSecret.rawValue] ?? ""
         openSubtitlesAPIKey = all[KeychainStore.Key.openSubtitlesAPIKey.rawValue] ?? ""
         assrtAPIKey = all[KeychainStore.Key.assrtAPIKey.rawValue] ?? ""
+        secretsRevision &+= 1
     }
 
     func saveDoubanCookie(_ cookie: String) {
         let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         KeychainStore.save(trimmed, for: .doubanCookie)
         hasDoubanCookie = !trimmed.isEmpty
+        secretsRevision &+= 1
     }
 
     var doubanCookie: String? {
@@ -276,11 +307,15 @@ final class AppStore {
     }
 
     func saveQuarkCookie(_ cookie: String) {
-        KeychainStore.save(cookie, for: .quarkCookie)
-        hasQuarkCookie = !cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        KeychainStore.save(trimmed, for: .quarkCookie)
+        hasQuarkCookie = !trimmed.isEmpty
+        prefetchedEpisodes.removeAll()
+        secretsRevision &+= 1
     }
 
     func hasCookie(for provider: CloudDriveProvider) -> Bool {
+        _ = secretsRevision
         if provider == .quark { return hasQuarkCookie }
         return !(KeychainStore.loadRaw(forKey: "drive_cookie_\(provider.rawValue)") ?? "").isEmpty
     }
@@ -290,6 +325,7 @@ final class AppStore {
             saveQuarkCookie(cookie)
         } else {
             KeychainStore.saveRaw(cookie.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "drive_cookie_\(provider.rawValue)")
+            secretsRevision &+= 1
         }
     }
 
@@ -298,6 +334,7 @@ final class AppStore {
             clearQuarkSession()
         } else {
             KeychainStore.saveRaw("", forKey: "drive_cookie_\(provider.rawValue)")
+            secretsRevision &+= 1
             // Clear the WebKit login state for this drive's domain too
             // (baidu.com / alipan.com / uc.cn / 115.com / 123pan.com),
             // so reopening the login sheet is not still signed in.
@@ -312,10 +349,14 @@ final class AppStore {
         KeychainStore.delete(.quarkCookie)
         hasQuarkCookie = false
         quarkProfile = nil
-        // Also clear the WebKit login state for quark.cn, otherwise
-        // reopening the login sheet would still be signed in and
-        // could re-extract the old cookie.
-        Task { await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: CloudDriveProvider.quark.cookieDomain) }
+        prefetchedEpisodes.removeAll()
+        invalidShareURLs.removeAll()
+        verifiedShareURLs.removeAll()
+        secretsRevision &+= 1
+        Task {
+            await QuarkClient.shared.clearAllResolutionCache()
+            await WebLoginSessionCleaner.clearWebsiteData(matchingDomain: CloudDriveProvider.quark.cookieDomain)
+        }
         showToast("已退出网盘登录")
     }
 
@@ -323,39 +364,51 @@ final class AppStore {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         KeychainStore.save(trimmed, for: .tmdbAPIKey)
         tmdbAPIKey = trimmed
+        secretsRevision &+= 1
     }
 
     func saveDanmakuCredentials(appID: String, appSecret: String) {
         let id = appID.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = appSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        KeychainStore.save(id, for: .danmakuAppID)
-        KeychainStore.save(secret, for: .danmakuAppSecret)
+        KeychainStore.batchUpdate([
+            KeychainStore.Key.danmakuAppID.rawValue: id,
+            KeychainStore.Key.danmakuAppSecret.rawValue: secret
+        ])
         danmakuAppID = id
         danmakuAppSecret = secret
+        secretsRevision &+= 1
     }
 
     func saveSubtitleKeys(openSubtitles: String, assrt: String) {
         let osKey = openSubtitles.trimmingCharacters(in: .whitespacesAndNewlines)
         let assrtKey = assrt.trimmingCharacters(in: .whitespacesAndNewlines)
-        KeychainStore.save(osKey, for: .openSubtitlesAPIKey)
-        KeychainStore.save(assrtKey, for: .assrtAPIKey)
+        KeychainStore.batchUpdate([
+            KeychainStore.Key.openSubtitlesAPIKey.rawValue: osKey,
+            KeychainStore.Key.assrtAPIKey.rawValue: assrtKey
+        ])
         openSubtitlesAPIKey = osKey
         assrtAPIKey = assrtKey
+        secretsRevision &+= 1
     }
 
     func endpointSecret(for id: UUID, field: String = "key") -> String {
-        KeychainStore.loadRaw(forKey: "ep_\(id.uuidString)_\(field)") ?? ""
+        _ = secretsRevision
+        return KeychainStore.loadRaw(forKey: "ep_\(id.uuidString)_\(field)") ?? ""
     }
 
     func saveEndpointSecret(_ value: String, for id: UUID, field: String = "key") {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         KeychainStore.saveRaw(trimmed, forKey: "ep_\(id.uuidString)_\(field)")
+        secretsRevision &+= 1
     }
 
     func deleteEndpointSecrets(for id: UUID) {
-        KeychainStore.saveRaw("", forKey: "ep_\(id.uuidString)_key")
-        KeychainStore.saveRaw("", forKey: "ep_\(id.uuidString)_appID")
-        KeychainStore.saveRaw("", forKey: "ep_\(id.uuidString)_appSecret")
+        KeychainStore.batchUpdate([
+            "ep_\(id.uuidString)_key": "",
+            "ep_\(id.uuidString)_appID": "",
+            "ep_\(id.uuidString)_appSecret": ""
+        ])
+        secretsRevision &+= 1
     }
 
     /// Resolves active TMDB-compatible credentials from editable endpoint list (with legacy fallback).
@@ -452,6 +505,24 @@ final class AppStore {
         return all.filter { hasMissingSecret(for: $0) }.map(\.name)
     }
 
+    func applyConfigBackup(state: PersistedState, secrets: [String: String]) {
+        batchMutate {
+            settings = state.settings
+            favorites = state.favorites
+            watchHistory = state.watchHistory
+            doubanEntries = state.doubanEntries
+            doubanProfile = state.doubanProfile
+            quarkProfile = state.quarkProfile
+            tempFileIDs = state.tempFileIDs
+            if !secrets.isEmpty {
+                KeychainStore.importAll(secrets)
+                reloadSecretsFromKeychain()
+            }
+            seedEditableEndpointsIfNeeded()
+        }
+        AccentThemeStore.shared.current = settings.accentTheme
+    }
+
     private func seedEditableEndpointsIfNeeded() {
         // Migrate existing TMDB config once so nothing the user entered is lost
         if settings.metadataEndpoints.isEmpty && !tmdbAPIKey.isEmpty {
@@ -512,9 +583,27 @@ final class AppStore {
         positionSeconds: Double,
         durationSeconds: Double
     ) {
+        // Preserve already-scraped artwork/metadata stored in watchHistory or
+        // favorites when the player's value copy `session.item` lacked it.
+        var mergedItem = item
+        let existing = watchHistory.first(where: { $0.id == item.id })?.item
+            ?? favorites.first(where: { $0.id == item.id })
+        if let existing {
+            if (mergedItem.posterURL ?? "").isEmpty { mergedItem.posterURL = existing.posterURL }
+            if (mergedItem.backdropURL ?? "").isEmpty { mergedItem.backdropURL = existing.backdropURL }
+            if mergedItem.rating == nil { mergedItem.rating = existing.rating }
+            if mergedItem.year == nil { mergedItem.year = existing.year }
+            if mergedItem.tmdbID == nil { mergedItem.tmdbID = existing.tmdbID }
+            if mergedItem.genres.isEmpty { mergedItem.genres = existing.genres }
+            if mergedItem.overview.isEmpty || mergedItem.overview.contains("自动匹配海报") {
+                if !existing.overview.isEmpty { mergedItem.overview = existing.overview }
+            }
+            if existing.isDemo == false { mergedItem.isDemo = false }
+        }
+
         let record = WatchRecord(
-            id: item.id,
-            item: item,
+            id: mergedItem.id,
+            item: mergedItem,
             episodeID: episode?.id,
             episodeTitle: episode?.title,
             sourceLineID: sourceLineID,
@@ -522,13 +611,15 @@ final class AppStore {
             durationSeconds: durationSeconds,
             lastWatchedAt: Date()
         )
-        watchHistory.removeAll { $0.id == item.id }
-        watchHistory.insert(record, at: 0)
-        if watchHistory.count > 100 {
-            watchHistory.removeLast(watchHistory.count - 100)
+        var updatedHistory = watchHistory.filter { $0.id != mergedItem.id }
+        updatedHistory.insert(record, at: 0)
+        if updatedHistory.count > 100 {
+            updatedHistory.removeLast(updatedHistory.count - 100)
         }
+        watchHistory = updatedHistory
+
         maybePrefetchNextEpisode(
-            item: item,
+            item: mergedItem,
             sourceLineID: sourceLineID,
             episode: episode,
             positionSeconds: positionSeconds,
@@ -539,10 +630,6 @@ final class AppStore {
     /// Near the end of an episode, warm the next episode's playable
     /// resolutions in QuarkClient's cache so auto-advance / manual next
     /// starts instantly instead of waiting on two API round-trips.
-    /// Only own-drive episodes are prefetched: share episodes need a
-    /// save/transfer first, and creating temp files early would fight
-    /// the player's cleanup bookkeeping. Failures are silent here; the
-    /// real switch resolves again and surfaces any error then.
     private func maybePrefetchNextEpisode(
         item: MediaItem,
         sourceLineID: String?,
@@ -550,27 +637,40 @@ final class AppStore {
         positionSeconds: Double,
         durationSeconds: Double
     ) {
-        // Trigger by remaining time, not just progress: the resolution
-        // cache TTL is 10 minutes, so prefetching a long episode at 75%
-        // (still >10 minutes from the end) would expire before the switch.
         guard durationSeconds > 0,
               positionSeconds / durationSeconds >= 0.5,
               durationSeconds - positionSeconds <= 8 * 60,
               let episode,
               let line = item.sourceLines.first(where: { $0.id == sourceLineID })
                 ?? item.sourceLines.first(where: { $0.episodes.contains(where: { $0.id == episode.id }) }),
-              let next = line.episodes.first(where: { $0.index == episode.index + 1 }),
+              line.provider == .quark
+        else { return }
+
+        // Match PlayerOverlayView's array-order advance first, falling back to index + 1.
+        let next: MediaEpisode?
+        if let currentPos = line.episodes.firstIndex(where: { $0.id == episode.id }),
+           currentPos + 1 < line.episodes.count {
+            next = line.episodes[currentPos + 1]
+        } else {
+            next = line.episodes.first(where: { $0.index == episode.index + 1 })
+        }
+
+        let preferHighest = settings.preferHighestQuality
+        guard let next,
               let fileID = next.fileId, !fileID.isEmpty,
               next.shareFidToken == nil,
-              !prefetchedEpisodeIDs.contains(next.id),
               let cookie = quarkCookie, !cookie.isEmpty
         else { return }
-        if prefetchedEpisodeIDs.count > 64 {
-            prefetchedEpisodeIDs.removeAll()
+
+        let now = Date()
+        let cacheKey = "\(next.id)|\(preferHighest)"
+        if let lastWarm = prefetchedEpisodes[cacheKey], now.timeIntervalSince(lastWarm) < 9 * 60 {
+            return
         }
-        prefetchedEpisodeIDs.insert(next.id)
-        let nextID = next.id
-        let preferHighest = settings.preferHighestQuality
+        if prefetchedEpisodes.count > 64 {
+            prefetchedEpisodes = prefetchedEpisodes.filter { now.timeIntervalSince($0.value) < 9 * 60 }
+        }
+        prefetchedEpisodes[cacheKey] = now
         Task {
             let warmed = await QuarkClient.shared.prefetchPlayableResolutions(
                 fileID: fileID,
@@ -578,9 +678,7 @@ final class AppStore {
                 cookie: cookie
             )
             if !warmed {
-                // Let a later progress tick retry instead of giving up
-                // for the whole session after one network hiccup.
-                prefetchedEpisodeIDs.remove(nextID)
+                prefetchedEpisodes.removeValue(forKey: cacheKey)
             }
         }
     }
@@ -599,7 +697,9 @@ final class AppStore {
 
     func resumePosition(for itemID: String, episodeID: String?) -> Double {
         guard let record = historyRecord(for: itemID) else { return 0 }
-        if let episodeID, let savedEp = record.episodeID, savedEp != episodeID {
+        if let episodeID, let savedEp = record.episodeID {
+            if savedEp != episodeID { return 0 }
+        } else if (episodeID != nil) != (record.episodeID != nil) {
             return 0
         }
         if Self.isFinished(positionSeconds: record.positionSeconds, durationSeconds: record.durationSeconds) {
@@ -614,7 +714,8 @@ final class AppStore {
     func resumePosition(for itemID: String, episode: MediaEpisode) -> Double {
         guard let record = historyRecord(for: itemID) else { return 0 }
         let exact = record.episodeID == episode.id
-        let sameIndex = Self.savedEpisodeIndex(in: record).map { $0 == episode.index } ?? false
+        let epNumber = Self.episodeNumber(in: episode.title) ?? episode.index
+        let sameIndex = Self.savedEpisodeIndex(in: record).map { $0 == epNumber || $0 == episode.index } ?? false
         guard exact || sameIndex else { return 0 }
         if Self.isFinished(positionSeconds: record.positionSeconds, durationSeconds: record.durationSeconds) {
             return 0
@@ -623,26 +724,34 @@ final class AppStore {
     }
 
     static func savedEpisodeIndex(in record: WatchRecord) -> Int? {
+        if let parsed = record.episodeTitle.flatMap(episodeNumber(in:)) {
+            return parsed
+        }
         if let episodeID = record.episodeID {
             for line in record.item.sourceLines {
                 if let ep = line.episodes.first(where: { $0.id == episodeID }) {
-                    return ep.index
+                    return episodeNumber(in: ep.title) ?? ep.index
                 }
             }
         }
-        return record.episodeTitle.flatMap(episodeNumber(in:))
+        return nil
     }
 
-    /// Extracts N from titles like "第12集", "EP12", "E12" or "12".
+    /// Extracts N from titles like "第12集", "S01E12", "三体_EP12", "E12" or "12".
     static func episodeNumber(in title: String) -> Int? {
-        let patterns = [#"第\s*(\d+)\s*[集话期]"#, #"(?i)\bEP?(\d{1,4})\b"#, #"^(\d{1,4})$"#]
+        let patterns = [
+            #"第\s*(\d{1,4})\s*[集话話期回]"#,
+            #"(?i)S\d{1,2}\s*E(\d{1,4})(?:$|[^0-9])"#,
+            #"(?i)(?:^|[^A-Za-z0-9])EP?(\d{1,4})(?:$|[^0-9])"#,
+            #"^\s*(\d{1,4})\s*$"#
+        ]
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
             let range = NSRange(title.startIndex..., in: title)
             if let match = regex.firstMatch(in: title, range: range),
                match.numberOfRanges > 1,
                let numberRange = Range(match.range(at: 1), in: title),
-               let value = Int(title[numberRange]), value > 0 {
+               let value = Int(title[numberRange]), value > 0, !(1900...2099).contains(value) {
                 return value
             }
         }
@@ -653,6 +762,35 @@ final class AppStore {
         watchHistory.removeAll { $0.id == id }
     }
 
+    /// Writes scraped artwork and metadata back into every stored copy of an
+    /// item (watch history & favorites) so Home "继续观看" stays in sync.
+    func applyMetadata(_ match: MetadataMatch, to itemID: String) {
+        if let idx = watchHistory.firstIndex(where: { $0.id == itemID }) {
+            var updated = watchHistory[idx].item
+            updated.posterURL = match.posterURL ?? updated.posterURL
+            updated.backdropURL = match.backdropURL ?? updated.backdropURL
+            updated.rating = match.rating ?? updated.rating
+            updated.year = match.year ?? updated.year
+            updated.overview = match.overview ?? updated.overview
+            updated.tmdbID = match.tmdbID ?? updated.tmdbID
+            if !match.genres.isEmpty { updated.genres = match.genres }
+            updated.isDemo = false
+            watchHistory[idx].item = updated
+        }
+        if let idx = favorites.firstIndex(where: { $0.id == itemID }) {
+            var updated = favorites[idx]
+            updated.posterURL = match.posterURL ?? updated.posterURL
+            updated.backdropURL = match.backdropURL ?? updated.backdropURL
+            updated.rating = match.rating ?? updated.rating
+            updated.year = match.year ?? updated.year
+            updated.overview = match.overview ?? updated.overview
+            updated.tmdbID = match.tmdbID ?? updated.tmdbID
+            if !match.genres.isEmpty { updated.genres = match.genres }
+            updated.isDemo = false
+            favorites[idx] = updated
+        }
+    }
+
     func clearHistory() {
         watchHistory.removeAll()
         showToast("已清空观看历史")
@@ -661,11 +799,12 @@ final class AppStore {
     func addRecentSearch(_ query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        settings.recentSearches.removeAll { $0 == trimmed }
-        settings.recentSearches.insert(trimmed, at: 0)
-        if settings.recentSearches.count > 12 {
-            settings.recentSearches.removeLast(settings.recentSearches.count - 12)
+        var updated = settings.recentSearches.filter { $0 != trimmed }
+        updated.insert(trimmed, at: 0)
+        if updated.count > 12 {
+            updated.removeLast(updated.count - 12)
         }
+        settings.recentSearches = updated
     }
 
     func showToast(_ message: String, isError: Bool = false) {
@@ -730,16 +869,9 @@ final class AppStore {
     // MARK: - Persistence
 
     private func scheduleSave() {
+        guard !suppressAutoSave else { return }
         saveTask?.cancel()
-        let snapshot = PersistedState(
-            settings: settings,
-            favorites: favorites,
-            watchHistory: watchHistory,
-            doubanEntries: doubanEntries,
-            doubanProfile: doubanProfile,
-            quarkProfile: quarkProfile,
-            tempFileIDs: tempFileIDs
-        )
+        let snapshot = currentSnapshot()
         let targetURL = fileURL
         let queue = saveQueue
         saveTask = Task {
@@ -751,6 +883,37 @@ final class AppStore {
             queue.async {
                 Self.writeStateSnapshot(snapshot, to: targetURL)
             }
+        }
+    }
+
+    private func enqueueImmediateAsyncSave() {
+        saveTask?.cancel()
+        let snapshot = currentSnapshot()
+        let targetURL = fileURL
+        saveQueue.async {
+            Self.writeStateSnapshot(snapshot, to: targetURL)
+        }
+    }
+
+    private func currentSnapshot() -> PersistedState {
+        PersistedState(
+            settings: settings,
+            favorites: favorites,
+            watchHistory: watchHistory,
+            doubanEntries: doubanEntries,
+            doubanProfile: doubanProfile,
+            quarkProfile: quarkProfile,
+            tempFileIDs: tempFileIDs
+        )
+    }
+
+    private func batchMutate(_ block: () -> Void) {
+        let previous = suppressAutoSave
+        suppressAutoSave = true
+        block()
+        suppressAutoSave = previous
+        if !previous {
+            enqueueImmediateAsyncSave()
         }
     }
 
@@ -810,12 +973,29 @@ final class AppStore {
     /// version as `state.json.bak`. Must only run on `saveQueue`
     /// (or via `saveQueue.sync`) so writes stay serialized and ordered.
     private nonisolated static func writeStateSnapshot(_ snapshot: PersistedState, to fileURL: URL) {
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(snapshot)
+        } catch {
+            AppLog.failure(.general, "编码本地数据", error)
+            return
+        }
         let fm = FileManager.default
         let backupURL = fileURL.appendingPathExtension("bak")
-        if fm.fileExists(atPath: fileURL.path) {
-            try? fm.removeItem(at: backupURL)
-            try? fm.copyItem(at: fileURL, to: backupURL)
+        // Atomically rotate the previous good file to .bak via a temp copy so
+        // a crash between remove and copy can never destroy .bak.
+        if fm.fileExists(atPath: fileURL.path),
+           let existingData = try? Data(contentsOf: fileURL),
+           (try? JSONDecoder().decode(PersistedState.self, from: existingData)) != nil {
+            let bakTemp = fileURL.deletingLastPathComponent()
+                .appendingPathComponent("state.json.bak.tmp-\(UUID().uuidString)")
+            if (try? existingData.write(to: bakTemp, options: .atomic)) != nil {
+                if fm.fileExists(atPath: backupURL.path) {
+                    _ = try? fm.replaceItemAt(backupURL, withItemAt: bakTemp)
+                } else {
+                    try? fm.moveItem(at: bakTemp, to: backupURL)
+                }
+            }
         }
         do {
             try data.write(to: fileURL, options: .atomic)
@@ -829,63 +1009,112 @@ final class AppStore {
     }
 
     func peekICloudBackup() async throws -> ICloudBackupSummary {
-        let config = settings.iCloudSync
-        return try await Task.detached(priority: .userInitiated) {
-            try ICloudSyncService().peek(config: config)
-        }.value
+        try await ICloudSyncService().peekAsync(config: settings.iCloudSync)
     }
 
     func syncWithICloud(silent: Bool = false) async {
-        guard !isSyncingICloud else { return }
+        if isSyncingICloud {
+            if !silent { pendingICloudSync = true }
+            return
+        }
         isSyncingICloud = true
-        defer { isSyncingICloud = false }
+        defer {
+            isSyncingICloud = false
+            if pendingICloudSync {
+                pendingICloudSync = false
+                Task { [weak self] in
+                    await self?.syncWithICloud(silent: false)
+                }
+            }
+        }
 
-        let config = settings.iCloudSync
-        let localSnapshot = PersistedState(
-            settings: settings,
-            favorites: favorites,
-            watchHistory: watchHistory,
-            doubanEntries: doubanEntries,
-            doubanProfile: doubanProfile,
-            quarkProfile: quarkProfile,
-            tempFileIDs: tempFileIDs
-        )
-        let localSecrets = config.includeSecrets ? KeychainStore.exportAll() : [:]
+        let initialConfig = settings.iCloudSync
+        let service = ICloudSyncService()
 
         do {
-            let outcome = try await Task.detached(priority: .userInitiated) {
-                try ICloudSyncService().sync(
-                    localState: localSnapshot,
-                    localSecrets: localSecrets,
-                    config: config
+            // 1. Pull remote envelope off-main without blocking Swift's cooperative pool.
+            let pulled = try await service.pullIfPresentAsync(config: initialConfig)
+            let remote = pulled.envelope
+            let folder = pulled.folderURL
+
+            // 2. Merge synchronously on @MainActor against the CURRENT live state
+            //    so any edits made while iCloud was downloading are never clobbered.
+            let liveConfig = settings.iCloudSync
+            let liveLocal = currentSnapshot()
+            let localSecrets = liveConfig.includeSecrets ? KeychainStore.exportAll() : [:]
+            let now = Date()
+
+            var mergedState = liveLocal
+            var cloudSecrets: [String: String]? = remote?.secrets
+            var secretsToImport: [String: String]?
+
+            if let remote {
+                let mergeResult = ICloudSyncService.mergeWithSecretRemap(
+                    local: liveLocal,
+                    remote: remote.state
                 )
-            }.value
-
-            let prevAuto = settings.iCloudSync
-            settings = outcome.mergedState.settings
-            settings.iCloudSync.isEnabled = prevAuto.isEnabled
-            settings.iCloudSync.includeSecrets = prevAuto.includeSecrets
-            settings.iCloudSync.customFolderPath = prevAuto.customFolderPath
-            settings.iCloudSync.lastSyncedAt = outcome.syncedAt
-            settings.iCloudSync.lastStatus = "同步成功"
-            favorites = outcome.mergedState.favorites
-            watchHistory = outcome.mergedState.watchHistory
-            doubanEntries = outcome.mergedState.doubanEntries
-            doubanProfile = outcome.mergedState.doubanProfile
-            tempFileIDs = outcome.mergedState.tempFileIDs
-            if let mergedQuark = outcome.mergedState.quarkProfile {
-                quarkProfile = mergedQuark
+                mergedState = mergeResult.state
+                if liveConfig.includeSecrets {
+                    let combined = ICloudSyncService.combineSecrets(
+                        localSecrets: localSecrets,
+                        remoteSecrets: remote.secrets ?? [:],
+                        remap: mergeResult.remoteToLocalSecretKey
+                    )
+                    cloudSecrets = combined.isEmpty ? nil : combined
+                    secretsToImport = combined.isEmpty ? nil : combined
+                } else {
+                    if let remoteSecrets = remote.secrets {
+                        var preserved = remoteSecrets
+                        for (remoteKey, localKey) in mergeResult.remoteToLocalSecretKey {
+                            if let val = preserved[remoteKey], !val.isEmpty, (preserved[localKey] ?? "").isEmpty {
+                                preserved[localKey] = val
+                            }
+                        }
+                        cloudSecrets = preserved
+                    } else {
+                        cloudSecrets = nil
+                    }
+                }
+            } else if liveConfig.includeSecrets {
+                let nonEmptyLocal = localSecrets.filter { !$0.value.isEmpty }
+                cloudSecrets = nonEmptyLocal.isEmpty ? nil : nonEmptyLocal
+                secretsToImport = nonEmptyLocal.isEmpty ? nil : nonEmptyLocal
             }
 
-            if let mergedSecrets = outcome.mergedSecrets, prevAuto.includeSecrets {
-                KeychainStore.importAll(mergedSecrets)
-                reloadSecretsFromKeychain()
-                seedEditableEndpointsIfNeeded()
+            mergedState.settings.iCloudSync = liveConfig
+            mergedState.settings.iCloudSync.lastSyncedAt = now
+            mergedState.settings.iCloudSync.lastStatus = "同步成功"
+
+            let envelopeToWrite = ICloudSyncEnvelope(
+                updatedAt: now,
+                state: mergedState,
+                secrets: cloudSecrets
+            )
+
+            // 3. Apply locally in one batched mutation before writing out to iCloud.
+            batchMutate {
+                settings = mergedState.settings
+                favorites = mergedState.favorites
+                watchHistory = mergedState.watchHistory
+                doubanEntries = mergedState.doubanEntries
+                doubanProfile = mergedState.doubanProfile
+                tempFileIDs = mergedState.tempFileIDs
+                if let mergedQuark = mergedState.quarkProfile {
+                    quarkProfile = mergedQuark
+                }
+                if let mergedSecrets = secretsToImport, liveConfig.includeSecrets {
+                    KeychainStore.importAll(mergedSecrets)
+                    reloadSecretsFromKeychain()
+                    seedEditableEndpointsIfNeeded()
+                }
             }
-            flushSaveImmediately()
+
+            // 4. Write merged envelope back to iCloud Drive off-main.
+            try await service.writeEnvelopeAsync(envelopeToWrite, toFolder: folder)
+
             if !silent {
                 let missing = missingEndpointSecretNames()
-                if !missing.isEmpty && !prevAuto.includeSecrets {
+                if !missing.isEmpty && !liveConfig.includeSecrets {
                     showToast("已同步，但「\(missing.joined(separator: "、"))」缺少密钥（可开启「同步登录凭证与密钥」）", isError: true)
                 } else {
                     showToast("iCloud 数据同步完成")
@@ -906,28 +1135,19 @@ final class AppStore {
         defer { isSyncingICloud = false }
 
         let config = settings.iCloudSync
-        let localSnapshot = PersistedState(
-            settings: settings,
-            favorites: favorites,
-            watchHistory: watchHistory,
-            doubanEntries: doubanEntries,
-            doubanProfile: doubanProfile,
-            quarkProfile: quarkProfile,
-            tempFileIDs: tempFileIDs
-        )
+        let localSnapshot = currentSnapshot()
         let localSecrets = config.includeSecrets ? KeychainStore.exportAll() : [:]
 
         do {
-            let outcome = try await Task.detached(priority: .userInitiated) {
-                try ICloudSyncService().push(
-                    localState: localSnapshot,
-                    localSecrets: localSecrets,
-                    config: config
-                )
-            }.value
-            settings.iCloudSync.lastSyncedAt = outcome.syncedAt
-            settings.iCloudSync.lastStatus = "已同步到 iCloud"
-            flushSaveImmediately()
+            let outcome = try await ICloudSyncService().pushAsync(
+                localState: localSnapshot,
+                localSecrets: localSecrets,
+                config: config
+            )
+            batchMutate {
+                settings.iCloudSync.lastSyncedAt = outcome.syncedAt
+                settings.iCloudSync.lastStatus = "已同步到 iCloud"
+            }
             if config.includeSecrets {
                 showToast("已同步到 iCloud 云盘（含 \(outcome.storedSecretCount) 项密钥与凭证）")
             } else {
@@ -947,35 +1167,34 @@ final class AppStore {
 
         let config = settings.iCloudSync
         do {
-            let outcome = try await Task.detached(priority: .userInitiated) {
-                try ICloudSyncService().pull(config: config)
-            }.value
+            let outcome = try await ICloudSyncService().pullAsync(config: config)
 
             let shouldRestoreSecrets = overrideIncludeSecrets ?? config.includeSecrets
             let prevICloud = settings.iCloudSync
-            settings = outcome.remoteState.settings
-            settings.iCloudSync.isEnabled = prevICloud.isEnabled
-            settings.iCloudSync.includeSecrets = shouldRestoreSecrets ? true : prevICloud.includeSecrets
-            settings.iCloudSync.customFolderPath = prevICloud.customFolderPath
-            settings.iCloudSync.lastSyncedAt = Date()
-            settings.iCloudSync.lastStatus = "已从 iCloud 恢复"
-            favorites = outcome.remoteState.favorites
-            watchHistory = outcome.remoteState.watchHistory
-            doubanEntries = outcome.remoteState.doubanEntries
-            doubanProfile = outcome.remoteState.doubanProfile
-            tempFileIDs = outcome.remoteState.tempFileIDs
-            if let remoteQuark = outcome.remoteState.quarkProfile {
-                quarkProfile = remoteQuark
-            }
-
             var restoredSecretCount = 0
-            if shouldRestoreSecrets, let remoteSecrets = outcome.remoteSecrets {
-                restoredSecretCount = remoteSecrets.values.filter { !$0.isEmpty }.count
-                KeychainStore.importAll(remoteSecrets)
-                reloadSecretsFromKeychain()
-                seedEditableEndpointsIfNeeded()
+
+            batchMutate {
+                settings = outcome.remoteState.settings
+                settings.iCloudSync.isEnabled = prevICloud.isEnabled
+                settings.iCloudSync.includeSecrets = shouldRestoreSecrets ? true : prevICloud.includeSecrets
+                settings.iCloudSync.customFolderPath = prevICloud.customFolderPath
+                settings.iCloudSync.lastSyncedAt = Date()
+                settings.iCloudSync.lastStatus = "已从 iCloud 恢复"
+                favorites = outcome.remoteState.favorites
+                watchHistory = outcome.remoteState.watchHistory
+                doubanEntries = outcome.remoteState.doubanEntries
+                doubanProfile = outcome.remoteState.doubanProfile
+                tempFileIDs = outcome.remoteState.tempFileIDs
+                if let remoteQuark = outcome.remoteState.quarkProfile {
+                    quarkProfile = remoteQuark
+                }
+                if shouldRestoreSecrets, let remoteSecrets = outcome.remoteSecrets {
+                    restoredSecretCount = remoteSecrets.values.filter { !$0.isEmpty }.count
+                    KeychainStore.importAll(remoteSecrets)
+                    reloadSecretsFromKeychain()
+                    seedEditableEndpointsIfNeeded()
+                }
             }
-            flushSaveImmediately()
 
             let timeText = outcome.updatedAt.formatted(date: .abbreviated, time: .shortened)
             let missing = missingEndpointSecretNames()
