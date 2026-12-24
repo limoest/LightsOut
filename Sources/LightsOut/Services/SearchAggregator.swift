@@ -486,7 +486,13 @@ nonisolated struct SearchAggregator {
         for dict in rawItems {
             let url = ((dict["url"] as? String) ?? (dict["link"] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !url.isEmpty else { continue }
+            // Only real http(s) share links enter the library; anything
+            // else (file:, javascript:, bare text) is dropped here, not
+            // just blocked later when opened.
+            guard let parsedURL = URL(string: url),
+                  let scheme = parsedURL.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  parsedURL.host?.isEmpty == false else { continue }
             let rawTitle = (dict["note"] as? String)?.nonEmpty
                 ?? (dict["title"] as? String)?.nonEmpty
                 ?? (dict["work_title"] as? String)?.nonEmpty

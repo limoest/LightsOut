@@ -246,13 +246,21 @@ enum TitleParser {
     }
 
     static func detectProvider(from urlString: String) -> CloudDriveProvider {
-        let lower = urlString.lowercased()
-        if lower.contains("pan.quark.cn") { return .quark }
-        if lower.contains("alipan.com") || lower.contains("aliyundrive.com") { return .aliyun }
-        if lower.contains("drive.uc.cn") { return .uc }
-        if lower.contains("pan.baidu.com") { return .baidu }
-        if lower.contains("115.com") || lower.contains("115cdn.com") || lower.contains("anxia.com") { return .drive115 }
-        if lower.contains("123pan.com") || lower.contains("123684.com") || lower.contains("123865.com") || lower.contains("123912.com") { return .drive123 }
+        // Host-based, never substring: "file:///x/pan.quark.cn/..." or a
+        // path/query mentioning a provider must not classify as that
+        // provider.
+        let host = URL(string: urlString)?.host?.lowercased()
+            ?? URL(string: "https://" + urlString)?.host?.lowercased()
+        guard let host else { return .other }
+        func hostIs(_ domain: String) -> Bool {
+            host == domain || host.hasSuffix("." + domain)
+        }
+        if hostIs("pan.quark.cn") { return .quark }
+        if hostIs("alipan.com") || hostIs("aliyundrive.com") { return .aliyun }
+        if hostIs("drive.uc.cn") { return .uc }
+        if hostIs("pan.baidu.com") { return .baidu }
+        if hostIs("115.com") || hostIs("115cdn.com") || hostIs("anxia.com") { return .drive115 }
+        if hostIs("123pan.com") || hostIs("123684.com") || hostIs("123865.com") || hostIs("123912.com") { return .drive123 }
         return .other
     }
 }

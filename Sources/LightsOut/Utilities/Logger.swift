@@ -71,9 +71,13 @@ enum AppLog {
         // URLs keep scheme + host (+port) only: path segments can carry
         // tokens (e.g. danmu_api's /<TOKEN> base URL), and userinfo,
         // query and fragment are dropped with them.
-        (#"(https?://)(?:[^\s/@]+@)?([^\s/?#:]+(?::[0-9]+)?)/[^\s]*"#, "$1$2/…"),
-        (#"(https?://)(?:[^\s/@]+@)?([^\s/?#:]+(?::[0-9]+)?)[?#][^\s]*"#, "$1$2?…"),
-        (#"(?i)\b(token|cookie|secret|password|passwd|api[_-]?key|app[_-]?secret|authorization|auth)\b\s*[:=]\s*[^\s,;]+"#, "$1=***"),
+        (#"([A-Za-z][A-Za-z0-9+.-]*://)(?:[^\s/@]+@)?([^\s/?#:]+(?::[0-9]+)?)/[^\s]*"#, "$1$2/…"),
+        (#"([A-Za-z][A-Za-z0-9+.-]*://)(?:[^\s/@]+@)?([^\s/?#:]+(?::[0-9]+)?)[?#][^\s]*"#, "$1$2?…"),
+        // JSON form: {"password":"..."} / "ck": "..."
+        (#"(?i)("(?:[A-Za-z0-9_-]*(?:token|cookie|secret|password|passwd|api[_-]?key|app[_-]?secret|authorization|auth|ck|dbcl2|stoken|passcode|pwd)[A-Za-z0-9_-]*)"\s*:\s*")[^"]*""#, "$1***"),
+        // key=value / key: value, allowing camelCase compounds like
+        // authToken and bare ck/dbcl2/stoken/passcode.
+        (#"(?i)\b([A-Za-z0-9_-]*(?:token|cookie|secret|password|passwd|api[_-]?key|app[_-]?secret|authorization|auth|ck|dbcl2|stoken|passcode|pwd)[A-Za-z0-9_-]*)\s*[:=]\s*"?[^\s,;"]+"#, "$1=***"),
         // Cookie-style `name=value; name=value` pairs: mask every value in
         // the run, not just ones with a credential-looking name. The first
         // rule covers pairs followed by `;`, the second the pair after a

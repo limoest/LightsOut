@@ -874,11 +874,18 @@ final class AppStore {
         // Preserve already-scraped artwork/metadata stored in watchHistory or
         // favorites when the player's value copy `session.item` lacked it.
         var mergedItem = item
-        let existing = watchHistory.first(where: { $0.id == item.id })?.item
-            ?? favorites.first(where: { $0.id == item.id })
-        if let existing {
-            if (mergedItem.posterURL ?? "").isEmpty { mergedItem.posterURL = existing.posterURL }
-            if (mergedItem.backdropURL ?? "").isEmpty { mergedItem.backdropURL = existing.backdropURL }
+        // Consult BOTH stored copies field by field: history may lack a
+        // poster the favourite has (or vice versa), and background
+        // scraping during playback updates the stored copies, so a
+        // stored non-empty artwork/metadata field wins over the
+        // session copy's possibly stale one for poster/backdrop.
+        let storedCopies = [
+            watchHistory.first(where: { $0.id == item.id })?.item,
+            favorites.first(where: { $0.id == item.id })
+        ].compactMap { $0 }
+        for existing in storedCopies {
+            if let stored = existing.posterURL, !stored.isEmpty { mergedItem.posterURL = stored }
+            if let stored = existing.backdropURL, !stored.isEmpty { mergedItem.backdropURL = stored }
             if mergedItem.rating == nil { mergedItem.rating = existing.rating }
             if mergedItem.year == nil { mergedItem.year = existing.year }
             if mergedItem.tmdbID == nil { mergedItem.tmdbID = existing.tmdbID }

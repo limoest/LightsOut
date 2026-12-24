@@ -328,14 +328,20 @@ nonisolated struct SubtitleService {
                     let re = (rf as NSString).pathExtension.lowercased()
                     return Self.scoreSubtitle(title: lf, language: "", format: le, hearingImpaired: false, episodeNumber: episodeNumber, preferBilingual: preferBilingual)
                         < Self.scoreSubtitle(title: rf, language: "", format: re, hearingImpaired: false, episodeNumber: episodeNumber, preferBilingual: preferBilingual)
-                } ?? fileList.first
+                }
+                // No fallback to an unfiltered entry: if every file is
+                // the wrong episode (or unsupported), fail instead of
+                // loading wrong-episode subtitles.
                 if let picked {
                     downloadStr = picked["url"] as? String
                     let ext = (((picked["f"] as? String) ?? "") as NSString).pathExtension.lowercased()
                     if supportedExts.contains(ext) { resolvedFormat = ext }
                 }
             }
-            if downloadStr == nil {
+            if downloadStr == nil, firstSub["filelist"] == nil {
+                // Direct-url fallback only when there is no file list to
+                // filter; with a list present, an empty filter result
+                // means "no right-episode file", not "take anything".
                 downloadStr = firstSub["url"] as? String
             }
             guard let dlStr = downloadStr, let dlURL = URL(string: dlStr) else {

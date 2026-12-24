@@ -996,6 +996,7 @@ struct PlayerOverlayView: View {
                         .controlSize(.small)
                     Button("移除当前字幕") {
                         manualSubtitleGeneration += 1
+                        isSearchingSubtitles = false
                         activeSubtitle = nil
                         subtitleStatusText = nil
                     }
@@ -1373,6 +1374,7 @@ struct PlayerOverlayView: View {
     }
 
     private func togglePlayPause() {
+        guard !isTornDown else { return }
         guard playbackError == nil else { return }
         if isPlaying {
             wantsToPlay = false
@@ -1400,6 +1402,7 @@ struct PlayerOverlayView: View {
     }
 
     private func seek(by delta: Double) {
+        guard !isTornDown else { return }
         guard duration > 0 else { return }
         seek(to: min(max(currentTime + delta, 0), duration))
         let secs = Int(abs(delta).rounded())
@@ -1471,6 +1474,7 @@ struct PlayerOverlayView: View {
     }
 
     private func seek(to seconds: Double) {
+        guard !isTornDown else { return }
         if duration <= 0 || seconds < duration - 0.5 { hasEnded = false }
         let clamped = duration > 0 ? min(max(seconds, 0), duration) : max(seconds, 0)
         let shouldResume = wantsToPlay && isPlaying
@@ -2475,11 +2479,19 @@ struct PlayerOverlayView: View {
 
     private func importLocalDanmaku() {
         manualDanmakuGeneration += 1
+        isSearchingDanmaku = false
+        // runModal keeps the main runloop turning: auto-next-episode or
+        // media keys can switch episodes while the panel is up, so the
+        // import must re-check its context before landing.
+        let autoGeneration = autoMatchGeneration
+        let itemID = session.item.id
+        let episodeID = session.episode?.id
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.xml, .json]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url,
               let data = try? Data(contentsOf: url) else { return }
+        guard manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID) else { return }
         let parsed: [DanmakuComment]
         if url.pathExtension.lowercased() == "json" {
             parsed = DanmakuService.parseCommentsResponse(data: data)
@@ -2564,6 +2576,10 @@ struct PlayerOverlayView: View {
 
     private func importLocalSubtitle() {
         manualSubtitleGeneration += 1
+        isSearchingSubtitles = false
+        let autoGeneration = autoMatchGeneration
+        let itemID = session.item.id
+        let episodeID = session.episode?.id
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [
             UTType(filenameExtension: "srt"),
@@ -2574,6 +2590,7 @@ struct PlayerOverlayView: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url,
               let data = try? Data(contentsOf: url) else { return }
+        guard manualContextIsCurrent(autoGeneration: autoGeneration, itemID: itemID, episodeID: episodeID) else { return }
         let cues = SubtitleParser.parse(data: data, fileExtension: url.pathExtension)
         guard !cues.isEmpty else {
             subtitleStatusText = "未能从该文件解析到有效字幕"

@@ -223,9 +223,10 @@ enum LocalVideoOpener {
             try? await Task.sleep(for: .milliseconds(450))
             // Poll while a sheet remains: settings editor sheets and
             // dialogs have no store flag, so no dismissal callback will
-            // re-trigger this flush. Bounded (~10 min) so a forgotten
-            // sheet cannot spin forever; the queue stays for next time.
-            for _ in 0..<1000 {
+            // re-trigger this flush. No cap: the queue only flushes
+            // once no modal remains, so waiting is always safe; a cap
+            // would strand queued files behind a long-lived sheet.
+            while true {
                 guard !Task.isCancelled, !queuedURLs.isEmpty else { return }
                 if !hasModalSheet(store) { break }
                 try? await Task.sleep(for: .milliseconds(600))
