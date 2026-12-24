@@ -682,10 +682,10 @@ nonisolated struct ICloudSyncService: Sendable {
             doubanEntries: mergedDouban,
             doubanProfile: mergedDoubanProfile,
             quarkProfile: mergedQuarkProfile,
-            revokedSecretKeys: mergedRevoked,
             // Temp playback files are device-session artifacts; never resurrect
             // deleted IDs from another Mac's older snapshot.
-            tempFileIDs: local.tempFileIDs
+            tempFileIDs: local.tempFileIDs,
+            revokedSecretKeys: mergedRevoked
         )
         return (state, secretRemap)
     }
