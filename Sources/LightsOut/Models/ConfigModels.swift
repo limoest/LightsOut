@@ -28,6 +28,114 @@ enum SearchSourceType: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+/// Decodes an array tolerantly: any single malformed or future-schema element
+/// is skipped instead of aborting the entire persisted state / iCloud backup.
+struct LossyDecodableArray<Element: Decodable>: Decodable {
+    let elements: [Element]
+
+    /// Swallows one arbitrary JSON value (scalar, array or object) so a
+    /// malformed element always advances the unkeyed container. The old
+    /// empty-struct version could not decode scalars at all, so the
+    /// container never advanced and decoding hung forever.
+    private struct AnyDecodable: Decodable {
+        private struct DynamicKey: CodingKey {
+            var stringValue: String
+            var intValue: Int? { nil }
+            init?(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+
+        init(from decoder: Decoder) throws {
+            let single = try decoder.singleValueContainer()
+            if single.decodeNil() { return }
+            if (try? single.decode(Bool.self)) != nil { return }
+            if (try? single.decode(Double.self)) != nil { return }
+            if (try? single.decode(String.self)) != nil { return }
+            if var unkeyed = try? decoder.unkeyedContainer() {
+                while !unkeyed.isAtEnd {
+                    _ = try unkeyed.decode(AnyDecodable.self)
+                }
+                return
+            }
+            let keyed = try decoder.container(keyedBy: DynamicKey.self)
+            for key in keyed.allKeys {
+                _ = try keyed.decode(AnyDecodable.self, forKey: key)
+            }
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var decoded: [Element] = []
+        // Belt and braces against a decoder whose failed element decode
+        // does not advance: never iterate more than the element count.
+        let maxIterations = container.count.map { $0 + 1 } ?? Int.max
+        var iterations = 0
+        while !container.isAtEnd {
+            iterations += 1
+            if iterations > maxIterations { break }
+            if let item = try? container.decode(Element.self) {
+                decoded.append(item)
+            } else if (try? container.decode(AnyDecodable.self)) == nil {
+                // Cannot even swallow this value; stop rather than spin.
+                break
+            }
+        }
+        self.elements = decoded
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// Decodes a `RawRepresentable` / `Decodable` field tolerantly: unknown
+    /// enum cases from newer app versions fall back to `defaultValue` instead
+    /// of throwing `dataCorrupted` and aborting backup recovery.
+    func decodeLossy<T: Decodable>(_ type: T.Type, forKey key: Key, default defaultValue: T) -> T {
+        (try? decodeIfPresent(T.self, forKey: key)) ?? defaultValue
+    }
+
+    func decodeLossyArray<T: Decodable>(_ type: T.Type, forKey key: Key) -> [T] {
+        (try? decodeIfPresent(LossyDecodableArray<T>.self, forKey: key))?.elements ?? []
+    }
+
+    /// Decodes a date stored either as an ISO-8601 string (exported
+    /// backups) or as a number (seconds since the reference date, the
+    /// `JSONEncoder` default used by state.json / the iCloud envelope),
+    /// whichever strategy the caller's decoder was configured with.
+    /// Without this, an ISO file read by a default decoder (or a numeric
+    /// file read by an ISO decoder) "succeeds" lossily with every date
+    /// silently reset to its default, because the surrounding models
+    /// swallow the per-field failure.
+    func decodeLossyDate(forKey key: Key, default defaultValue: Date) -> Date {
+        decodeLossyDateIfPresent(forKey: key) ?? defaultValue
+    }
+
+    func decodeLossyDateIfPresent(forKey key: Key) -> Date? {
+        if let date = try? decodeIfPresent(Date.self, forKey: key) {
+            return date
+        }
+        if let seconds = try? decodeIfPresent(Double.self, forKey: key) {
+            return Date(timeIntervalSinceReferenceDate: seconds)
+        }
+        if let text = try? decodeIfPresent(String.self, forKey: key) {
+            return LossyDateParser.parseISO8601(text)
+        }
+        return nil
+    }
+}
+
+enum LossyDateParser {
+    static func parseISO8601(_ text: String) -> Date? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: trimmed) { return date }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: trimmed)
+    }
+}
+
 struct SearchSourceConfig: Identifiable, Hashable, Codable, Sendable {
     var id: UUID = UUID()
     var name: String
@@ -39,6 +147,44 @@ struct SearchSourceConfig: Identifiable, Hashable, Codable, Sendable {
     var customChannels: String = ""
     var lastStatus: String?
     var lastLatencyMs: Int?
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        baseURL: String,
+        type: SearchSourceType,
+        isEnabled: Bool = true,
+        authToken: String = "",
+        onlyQuark: Bool = true,
+        customChannels: String = "",
+        lastStatus: String? = nil,
+        lastLatencyMs: Int? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.baseURL = baseURL
+        self.type = type
+        self.isEnabled = isEnabled
+        self.authToken = authToken
+        self.onlyQuark = onlyQuark
+        self.customChannels = customChannels
+        self.lastStatus = lastStatus
+        self.lastLatencyMs = lastLatencyMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.decodeLossy(UUID.self, forKey: .id, default: UUID())
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "搜索源"
+        baseURL = try c.decode(String.self, forKey: .baseURL)
+        type = c.decodeLossy(SearchSourceType.self, forKey: .type, default: .panSou)
+        isEnabled = c.decodeLossy(Bool.self, forKey: .isEnabled, default: true)
+        authToken = c.decodeLossy(String.self, forKey: .authToken, default: "")
+        onlyQuark = c.decodeLossy(Bool.self, forKey: .onlyQuark, default: true)
+        customChannels = c.decodeLossy(String.self, forKey: .customChannels, default: "")
+        lastStatus = try? c.decodeIfPresent(String.self, forKey: .lastStatus)
+        lastLatencyMs = try? c.decodeIfPresent(Int.self, forKey: .lastLatencyMs)
+    }
 }
 
 enum MetadataMode: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -117,6 +263,23 @@ struct CustomEndpointConfig: Identifiable, Hashable, Codable, Sendable {
     /// `"tmdb"`, `"danmaku"`, `"opensubtitles"`, `"assrt"`
     var kind: String
     var isEnabled: Bool = true
+
+    init(id: UUID = UUID(), name: String, baseURL: String, kind: String, isEnabled: Bool = true) {
+        self.id = id
+        self.name = name
+        self.baseURL = baseURL
+        self.kind = kind
+        self.isEnabled = isEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.decodeLossy(UUID.self, forKey: .id, default: UUID())
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "自定义接口"
+        baseURL = try c.decode(String.self, forKey: .baseURL)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "danmaku"
+        isEnabled = c.decodeLossy(Bool.self, forKey: .isEnabled, default: true)
+    }
 }
 
 struct ICloudSyncConfig: Hashable, Codable, Sendable {
@@ -125,6 +288,29 @@ struct ICloudSyncConfig: Hashable, Codable, Sendable {
     var customFolderPath: String?
     var lastSyncedAt: Date?
     var lastStatus: String?
+
+    init(
+        isEnabled: Bool = false,
+        includeSecrets: Bool = false,
+        customFolderPath: String? = nil,
+        lastSyncedAt: Date? = nil,
+        lastStatus: String? = nil
+    ) {
+        self.isEnabled = isEnabled
+        self.includeSecrets = includeSecrets
+        self.customFolderPath = customFolderPath
+        self.lastSyncedAt = lastSyncedAt
+        self.lastStatus = lastStatus
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = c.decodeLossy(Bool.self, forKey: .isEnabled, default: false)
+        includeSecrets = c.decodeLossy(Bool.self, forKey: .includeSecrets, default: false)
+        customFolderPath = try? c.decodeIfPresent(String.self, forKey: .customFolderPath)
+        lastSyncedAt = c.decodeLossyDateIfPresent(forKey: .lastSyncedAt)
+        lastStatus = try? c.decodeIfPresent(String.self, forKey: .lastStatus)
+    }
 }
 
 struct DanmakuConfig: Hashable, Codable, Sendable {
@@ -137,21 +323,22 @@ struct DanmakuConfig: Hashable, Codable, Sendable {
     var displayAreaRatio: Double = 0.55
     var speedSeconds: Double = 9.0
     var offsetSeconds: Double = 0.0
+    var autoMatchOnPlay: Bool = true
 
     init() {}
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        mode = try c.decodeIfPresent(DanmakuSourceMode.self, forKey: .mode) ?? .autoNoKey
-        let rawServer = try c.decodeIfPresent(String.self, forKey: .serverURL) ?? ""
-        serverURL = rawServer
-        endpoints = try c.decodeIfPresent([CustomEndpointConfig].self, forKey: .endpoints) ?? []
-        isEnabledByDefault = try c.decodeIfPresent(Bool.self, forKey: .isEnabledByDefault) ?? true
-        opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 0.85
-        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 20
-        displayAreaRatio = try c.decodeIfPresent(Double.self, forKey: .displayAreaRatio) ?? 0.55
-        speedSeconds = try c.decodeIfPresent(Double.self, forKey: .speedSeconds) ?? 9.0
-        offsetSeconds = try c.decodeIfPresent(Double.self, forKey: .offsetSeconds) ?? 0.0
+        mode = c.decodeLossy(DanmakuSourceMode.self, forKey: .mode, default: .autoNoKey)
+        serverURL = c.decodeLossy(String.self, forKey: .serverURL, default: "")
+        endpoints = c.decodeLossyArray(CustomEndpointConfig.self, forKey: .endpoints)
+        isEnabledByDefault = c.decodeLossy(Bool.self, forKey: .isEnabledByDefault, default: true)
+        opacity = c.decodeLossy(Double.self, forKey: .opacity, default: 0.85)
+        fontSize = c.decodeLossy(Double.self, forKey: .fontSize, default: 20)
+        displayAreaRatio = c.decodeLossy(Double.self, forKey: .displayAreaRatio, default: 0.55)
+        speedSeconds = c.decodeLossy(Double.self, forKey: .speedSeconds, default: 9.0)
+        offsetSeconds = c.decodeLossy(Double.self, forKey: .offsetSeconds, default: 0.0)
+        autoMatchOnPlay = c.decodeLossy(Bool.self, forKey: .autoMatchOnPlay, default: true)
     }
 }
 
@@ -165,20 +352,38 @@ struct SubtitleConfig: Hashable, Codable, Sendable {
     var fontSize: Double = 24
     var offsetSeconds: Double = 0.0
     var showBackgroundPill: Bool = true
+    /// Subtitle style memory (rendered by SubtitleOverlayView; Settings UI
+    /// can bind these directly). Outline strength 0 = none, 1 = default,
+    /// up to 2 for bright scenes. Background opacity applies to the pill.
+    var outlineStrength: Double = 1.0
+    var backgroundOpacity: Double = 0.55
+    var isBold: Bool = true
+    /// Extra distance from the bottom edge, in points, on top of the
+    /// control-bar-aware base offset. Negative moves subtitles lower.
+    var bottomOffset: Double = 0.0
+    var autoMatchOnPlay: Bool = true
+    var preferBilingual: Bool = true
 
     init() {}
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        mode = try c.decodeIfPresent(SubtitleSourceMode.self, forKey: .mode) ?? .autoNoKey
-        openSubtitlesBaseURL = try c.decodeIfPresent(String.self, forKey: .openSubtitlesBaseURL) ?? "https://api.opensubtitles.com/api/v1"
-        assrtBaseURL = try c.decodeIfPresent(String.self, forKey: .assrtBaseURL) ?? "https://api.assrt.net/v1"
-        endpoints = try c.decodeIfPresent([CustomEndpointConfig].self, forKey: .endpoints) ?? []
-        isEnabledByDefault = try c.decodeIfPresent(Bool.self, forKey: .isEnabledByDefault) ?? true
-        preferredLanguage = try c.decodeIfPresent(String.self, forKey: .preferredLanguage) ?? "zh-cn"
-        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 24
-        offsetSeconds = try c.decodeIfPresent(Double.self, forKey: .offsetSeconds) ?? 0.0
-        showBackgroundPill = try c.decodeIfPresent(Bool.self, forKey: .showBackgroundPill) ?? true
+        mode = c.decodeLossy(SubtitleSourceMode.self, forKey: .mode, default: .autoNoKey)
+        openSubtitlesBaseURL = c.decodeLossy(String.self, forKey: .openSubtitlesBaseURL, default: "https://api.opensubtitles.com/api/v1")
+        assrtBaseURL = c.decodeLossy(String.self, forKey: .assrtBaseURL, default: "https://api.assrt.net/v1")
+        endpoints = c.decodeLossyArray(CustomEndpointConfig.self, forKey: .endpoints)
+        isEnabledByDefault = c.decodeLossy(Bool.self, forKey: .isEnabledByDefault, default: true)
+        preferredLanguage = c.decodeLossy(String.self, forKey: .preferredLanguage, default: "zh-cn")
+        fontSize = c.decodeLossy(Double.self, forKey: .fontSize, default: 24)
+        offsetSeconds = c.decodeLossy(Double.self, forKey: .offsetSeconds, default: 0.0)
+        showBackgroundPill = c.decodeLossy(Bool.self, forKey: .showBackgroundPill, default: true)
+        // Style fields added later; old saved data decodes with defaults.
+        outlineStrength = min(max(c.decodeLossy(Double.self, forKey: .outlineStrength, default: 1.0), 0), 2)
+        backgroundOpacity = min(max(c.decodeLossy(Double.self, forKey: .backgroundOpacity, default: 0.55), 0), 1)
+        isBold = c.decodeLossy(Bool.self, forKey: .isBold, default: true)
+        bottomOffset = min(max(c.decodeLossy(Double.self, forKey: .bottomOffset, default: 0.0), -40), 160)
+        autoMatchOnPlay = c.decodeLossy(Bool.self, forKey: .autoMatchOnPlay, default: true)
+        preferBilingual = c.decodeLossy(Bool.self, forKey: .preferBilingual, default: true)
     }
 }
 
@@ -190,6 +395,35 @@ struct QuarkAccountProfile: Hashable, Codable, Sendable {
     var totalCapacityBytes: Int64
     var usedCapacityBytes: Int64
     var lastVerifiedAt: Date
+
+    init(
+        nickname: String,
+        avatarURL: String? = nil,
+        memberType: String? = nil,
+        isSVIP: Bool = false,
+        totalCapacityBytes: Int64 = 0,
+        usedCapacityBytes: Int64 = 0,
+        lastVerifiedAt: Date = Date()
+    ) {
+        self.nickname = nickname
+        self.avatarURL = avatarURL
+        self.memberType = memberType
+        self.isSVIP = isSVIP
+        self.totalCapacityBytes = totalCapacityBytes
+        self.usedCapacityBytes = usedCapacityBytes
+        self.lastVerifiedAt = lastVerifiedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nickname = c.decodeLossy(String.self, forKey: .nickname, default: "网盘用户")
+        avatarURL = try? c.decodeIfPresent(String.self, forKey: .avatarURL)
+        memberType = try? c.decodeIfPresent(String.self, forKey: .memberType)
+        isSVIP = c.decodeLossy(Bool.self, forKey: .isSVIP, default: false)
+        totalCapacityBytes = c.decodeLossy(Int64.self, forKey: .totalCapacityBytes, default: 0)
+        usedCapacityBytes = c.decodeLossy(Int64.self, forKey: .usedCapacityBytes, default: 0)
+        lastVerifiedAt = c.decodeLossyDate(forKey: .lastVerifiedAt, default: .distantPast)
+    }
 
     var capacitySummary: String {
         let used = ByteCountFormatter.string(fromByteCount: usedCapacityBytes, countStyle: .file)
@@ -203,8 +437,32 @@ struct QuarkAccountProfile: Hashable, Codable, Sendable {
     }
 }
 
+/// Selectable accent colour themes. The palette itself lives in
+/// GlassTheme (`AccentTheme.palette`); this enum is only the persisted
+/// choice, so old saved data without the field decodes as warm orange.
+enum AccentTheme: String, CaseIterable, Identifiable, Codable, Sendable {
+    case warmOrange
+    case tealBlue
+    case violet
+    case green
+    case pink
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .warmOrange: "暖橙"
+        case .tealBlue: "青蓝"
+        case .violet: "紫罗兰"
+        case .green: "森绿"
+        case .pink: "樱粉"
+        }
+    }
+}
+
 struct AppSettings: Hashable, Codable, Sendable {
     var appearance: AppearanceMode = .system
+    var accentTheme: AccentTheme = .warmOrange
     var glassBarOpacity: Double = 0.72
     var selectedDriveProvider: CloudDriveProvider = .quark
     var preferHighestQuality: Bool = true
@@ -229,26 +487,27 @@ struct AppSettings: Hashable, Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        appearance = try c.decodeIfPresent(AppearanceMode.self, forKey: .appearance) ?? .system
-        glassBarOpacity = try c.decodeIfPresent(Double.self, forKey: .glassBarOpacity) ?? 0.72
-        selectedDriveProvider = try c.decodeIfPresent(CloudDriveProvider.self, forKey: .selectedDriveProvider) ?? .quark
-        preferHighestQuality = try c.decodeIfPresent(Bool.self, forKey: .preferHighestQuality) ?? true
-        autoCleanTempFolder = try c.decodeIfPresent(Bool.self, forKey: .autoCleanTempFolder) ?? true
-        tempFolderName = try c.decodeIfPresent(String.self, forKey: .tempFolderName) ?? "关灯_临时播放"
-        onlyFilterQuarkByDefault = try c.decodeIfPresent(Bool.self, forKey: .onlyFilterQuarkByDefault) ?? true
-        showDemoShowcaseOnHome = try c.decodeIfPresent(Bool.self, forKey: .showDemoShowcaseOnHome) ?? true
-        externalPlayerAppPath = try c.decodeIfPresent(String.self, forKey: .externalPlayerAppPath)
-        externalPlayerDisplayName = try c.decodeIfPresent(String.self, forKey: .externalPlayerDisplayName)
-        metadataMode = try c.decodeIfPresent(MetadataMode.self, forKey: .metadataMode) ?? .autoNoKey
-        metadataProxyURL = try c.decodeIfPresent(String.self, forKey: .metadataProxyURL) ?? ""
-        metadataEndpoints = try c.decodeIfPresent([CustomEndpointConfig].self, forKey: .metadataEndpoints) ?? []
-        danmaku = try c.decodeIfPresent(DanmakuConfig.self, forKey: .danmaku) ?? DanmakuConfig()
-        subtitle = try c.decodeIfPresent(SubtitleConfig.self, forKey: .subtitle) ?? SubtitleConfig()
-        searchSources = try c.decodeIfPresent([SearchSourceConfig].self, forKey: .searchSources) ?? []
-        recentSearches = try c.decodeIfPresent([String].self, forKey: .recentSearches) ?? []
-        lastSeenVersion = try c.decodeIfPresent(String.self, forKey: .lastSeenVersion)
-        doubanUserID = try c.decodeIfPresent(String.self, forKey: .doubanUserID) ?? ""
-        iCloudSync = try c.decodeIfPresent(ICloudSyncConfig.self, forKey: .iCloudSync) ?? ICloudSyncConfig()
+        appearance = c.decodeLossy(AppearanceMode.self, forKey: .appearance, default: .system)
+        accentTheme = c.decodeLossy(AccentTheme.self, forKey: .accentTheme, default: .warmOrange)
+        glassBarOpacity = c.decodeLossy(Double.self, forKey: .glassBarOpacity, default: 0.72)
+        selectedDriveProvider = c.decodeLossy(CloudDriveProvider.self, forKey: .selectedDriveProvider, default: .quark)
+        preferHighestQuality = c.decodeLossy(Bool.self, forKey: .preferHighestQuality, default: true)
+        autoCleanTempFolder = c.decodeLossy(Bool.self, forKey: .autoCleanTempFolder, default: true)
+        tempFolderName = c.decodeLossy(String.self, forKey: .tempFolderName, default: "关灯_临时播放")
+        onlyFilterQuarkByDefault = c.decodeLossy(Bool.self, forKey: .onlyFilterQuarkByDefault, default: true)
+        showDemoShowcaseOnHome = c.decodeLossy(Bool.self, forKey: .showDemoShowcaseOnHome, default: true)
+        externalPlayerAppPath = try? c.decodeIfPresent(String.self, forKey: .externalPlayerAppPath)
+        externalPlayerDisplayName = try? c.decodeIfPresent(String.self, forKey: .externalPlayerDisplayName)
+        metadataMode = c.decodeLossy(MetadataMode.self, forKey: .metadataMode, default: .autoNoKey)
+        metadataProxyURL = c.decodeLossy(String.self, forKey: .metadataProxyURL, default: "")
+        metadataEndpoints = c.decodeLossyArray(CustomEndpointConfig.self, forKey: .metadataEndpoints)
+        danmaku = c.decodeLossy(DanmakuConfig.self, forKey: .danmaku, default: DanmakuConfig())
+        subtitle = c.decodeLossy(SubtitleConfig.self, forKey: .subtitle, default: SubtitleConfig())
+        searchSources = c.decodeLossyArray(SearchSourceConfig.self, forKey: .searchSources)
+        recentSearches = c.decodeLossyArray(String.self, forKey: .recentSearches)
+        lastSeenVersion = try? c.decodeIfPresent(String.self, forKey: .lastSeenVersion)
+        doubanUserID = c.decodeLossy(String.self, forKey: .doubanUserID, default: "")
+        iCloudSync = c.decodeLossy(ICloudSyncConfig.self, forKey: .iCloudSync, default: ICloudSyncConfig())
     }
 }
 
@@ -259,16 +518,27 @@ enum AppVersionInfo {
     static let githubRepo = "limoest/LightsOut"
     static let githubURL = "https://github.com/limoest/LightsOut"
 
+    /// Single source of truth is `CFBundleShortVersionString` in
+    /// Resources/Info.plist (the build scripts read the version from
+    /// there too). The literal below is only a fallback for running
+    /// outside an app bundle (e.g. `swift run` / unit tests) where
+    /// Bundle.main has no Info.plist — keep it in sync with Info.plist
+    /// at release time, but never rely on it in the shipped app.
     static let currentVersion: String = {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.2"
+        if let bundled = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+           !bundled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return bundled
+        }
+        return "1.5.0" // fallback only; see comment above
     }()
 
     static let releaseNotes: [String] = [
-        "修复夸克分享解析出现「非法token」的问题（严格编码 Base64 参数）。",
-        "播放器支持原画格式（如 MKV）无法直解时自动切换至 4K / 2K / 超清 转码流。",
-        "播放器新增缓冲实时网速、分辨率 / 帧率 / 码率显示与杜比视界 DV 标记提示。",
-        "搜索源新增「无需认证 / 账号密码 / Token」分段切换，原生支持 PanSou 登录换取 JWT 与过期续期。",
-        "优化搜索弹窗磨砂质感、加载居中与弹幕多源自动回退（清晰提示 HTTP 403 等错误）。"
+        "播放时自动匹配弹幕与字幕（可在设置中开关），优先中英双语字幕；手动选择不再串集。",
+        "追剧页新增类型筛选：全部 / 电影 / 剧集 / 纪录片 / 动画 / 综艺。",
+        "豆瓣标记可写回：改状态 / 取消同步回豆瓣，保留已有评分、短评与标签。",
+        "修复 iCloud 同步误报与豆瓣「看过」被回退；登出后账号状态不再被同步复活。",
+        "继续观看海报自动补齐，退出播放不再覆盖刚刮好的海报。",
+        "全面打磨界面与播放体验：骨架屏、海报预加载、主题色、快捷键与本地文件打开。"
     ]
 }
 
@@ -319,7 +589,29 @@ struct DoubanEntry: Identifiable, Hashable, Codable, Sendable {
     var item: MediaItem
     var userRating: Double?
     var comment: String?
+    /// User's own Douban tags on this mark, kept so a status change can
+    /// carry them back instead of risking the server clearing them.
+    var tags: [String] = []
     var markedDateText: String?
+
+    init(status: DoubanStatus, item: MediaItem, userRating: Double? = nil, comment: String? = nil, tags: [String] = [], markedDateText: String? = nil) {
+        self.status = status
+        self.item = item
+        self.userRating = userRating
+        self.comment = comment
+        self.tags = tags
+        self.markedDateText = markedDateText
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = c.decodeLossy(DoubanStatus.self, forKey: .status, default: .wish)
+        item = try c.decode(MediaItem.self, forKey: .item)
+        userRating = try? c.decodeIfPresent(Double.self, forKey: .userRating)
+        comment = try? c.decodeIfPresent(String.self, forKey: .comment)
+        tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []
+        markedDateText = try? c.decodeIfPresent(String.self, forKey: .markedDateText)
+    }
 }
 
 struct DoubanAccountProfile: Hashable, Codable, Sendable {
@@ -330,6 +622,35 @@ struct DoubanAccountProfile: Hashable, Codable, Sendable {
     var wishCount: Int = 0
     var watchingCount: Int = 0
     var watchedCount: Int = 0
+
+    init(
+        userID: String,
+        nickname: String,
+        avatarURL: String? = nil,
+        lastSyncedAt: Date? = nil,
+        wishCount: Int = 0,
+        watchingCount: Int = 0,
+        watchedCount: Int = 0
+    ) {
+        self.userID = userID
+        self.nickname = nickname
+        self.avatarURL = avatarURL
+        self.lastSyncedAt = lastSyncedAt
+        self.wishCount = wishCount
+        self.watchingCount = watchingCount
+        self.watchedCount = watchedCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        userID = c.decodeLossy(String.self, forKey: .userID, default: "")
+        nickname = c.decodeLossy(String.self, forKey: .nickname, default: "豆瓣用户")
+        avatarURL = try? c.decodeIfPresent(String.self, forKey: .avatarURL)
+        lastSyncedAt = c.decodeLossyDateIfPresent(forKey: .lastSyncedAt)
+        wishCount = c.decodeLossy(Int.self, forKey: .wishCount, default: 0)
+        watchingCount = c.decodeLossy(Int.self, forKey: .watchingCount, default: 0)
+        watchedCount = c.decodeLossy(Int.self, forKey: .watchedCount, default: 0)
+    }
 }
 
 struct PersistedState: Codable, Sendable {
@@ -340,9 +661,15 @@ struct PersistedState: Codable, Sendable {
     var doubanProfile: DoubanAccountProfile?
     var quarkProfile: QuarkAccountProfile?
     var tempFileIDs: [String] = []
+    /// Logout tombstones: secret key -> revocation time (epoch seconds).
+    /// Merging is otherwise additive-only, so without these a logged-out
+    /// cookie would be resurrected from the iCloud envelope on the next
+    /// sync. Cleared when the user logs in again on any device that
+    /// syncs the newer state.
+    var revokedSecretKeys: [String: Double] = [:]
 
     enum CodingKeys: String, CodingKey {
-        case settings, favorites, watchHistory, doubanEntries, doubanWishList, doubanProfile, quarkProfile, tempFileIDs
+        case settings, favorites, watchHistory, doubanEntries, doubanWishList, doubanProfile, quarkProfile, tempFileIDs, revokedSecretKeys
     }
 
     init(
@@ -352,7 +679,8 @@ struct PersistedState: Codable, Sendable {
         doubanEntries: [DoubanEntry] = [],
         doubanProfile: DoubanAccountProfile? = nil,
         quarkProfile: QuarkAccountProfile? = nil,
-        tempFileIDs: [String] = []
+        tempFileIDs: [String] = [],
+        revokedSecretKeys: [String: Double] = [:]
     ) {
         self.settings = settings
         self.favorites = favorites
@@ -361,23 +689,26 @@ struct PersistedState: Codable, Sendable {
         self.doubanProfile = doubanProfile
         self.quarkProfile = quarkProfile
         self.tempFileIDs = tempFileIDs
+        self.revokedSecretKeys = revokedSecretKeys
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        settings = try c.decodeIfPresent(AppSettings.self, forKey: .settings) ?? AppSettings()
-        favorites = try c.decodeIfPresent([MediaItem].self, forKey: .favorites) ?? []
-        watchHistory = try c.decodeIfPresent([WatchRecord].self, forKey: .watchHistory) ?? []
-        if let entries = try c.decodeIfPresent([DoubanEntry].self, forKey: .doubanEntries) {
-            doubanEntries = entries
-        } else if let legacyWish = try c.decodeIfPresent([MediaItem].self, forKey: .doubanWishList) {
+        settings = c.decodeLossy(AppSettings.self, forKey: .settings, default: AppSettings())
+        favorites = c.decodeLossyArray(MediaItem.self, forKey: .favorites)
+        watchHistory = c.decodeLossyArray(WatchRecord.self, forKey: .watchHistory)
+        if c.contains(.doubanEntries) {
+            doubanEntries = c.decodeLossyArray(DoubanEntry.self, forKey: .doubanEntries)
+        } else if c.contains(.doubanWishList) {
+            let legacyWish = c.decodeLossyArray(MediaItem.self, forKey: .doubanWishList)
             doubanEntries = legacyWish.map { DoubanEntry(status: .wish, item: $0) }
         } else {
             doubanEntries = []
         }
-        doubanProfile = try c.decodeIfPresent(DoubanAccountProfile.self, forKey: .doubanProfile)
-        quarkProfile = try c.decodeIfPresent(QuarkAccountProfile.self, forKey: .quarkProfile)
-        tempFileIDs = try c.decodeIfPresent([String].self, forKey: .tempFileIDs) ?? []
+        doubanProfile = try? c.decodeIfPresent(DoubanAccountProfile.self, forKey: .doubanProfile)
+        quarkProfile = try? c.decodeIfPresent(QuarkAccountProfile.self, forKey: .quarkProfile)
+        tempFileIDs = c.decodeLossyArray(String.self, forKey: .tempFileIDs)
+        revokedSecretKeys = c.decodeLossy([String: Double].self, forKey: .revokedSecretKeys, default: [:])
     }
 
     func encode(to encoder: Encoder) throws {
@@ -389,5 +720,6 @@ struct PersistedState: Codable, Sendable {
         try c.encodeIfPresent(doubanProfile, forKey: .doubanProfile)
         try c.encodeIfPresent(quarkProfile, forKey: .quarkProfile)
         try c.encode(tempFileIDs, forKey: .tempFileIDs)
+        try c.encode(revokedSecretKeys, forKey: .revokedSecretKeys)
     }
 }

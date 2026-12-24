@@ -9,6 +9,7 @@ struct FloatingGlassBar: View {
 
     @Namespace private var activePillNamespace
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var searchHovered = false
 
     var body: some View {
@@ -25,17 +26,15 @@ struct FloatingGlassBar: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background {
-                // Adjustable high-contrast frost backing so text stays crisp over busy posters
-                Capsule()
-                    .fill(
-                        (scheme == .dark
-                            ? Color(red: 0.08, green: 0.09, blue: 0.13)
-                            : Color.white
-                        ).opacity(min(max(glassOpacity, 0), 1) * (scheme == .dark ? 0.88 : 0.94))
-                    )
-            }
-            .glassEffect(.regular.interactive(), in: .capsule)
+            .glassEffect(
+                .regular.tint(
+                    (scheme == .dark
+                        ? Color(red: 0.08, green: 0.09, blue: 0.13)
+                        : Color.white
+                    ).opacity(min(max(glassOpacity, 0), 1) * (scheme == .dark ? 0.56 : 0.62))
+                ),
+                in: .capsule
+            )
             .overlay(
                 Capsule()
                     .strokeBorder(
@@ -61,7 +60,7 @@ struct FloatingGlassBar: View {
     private func tabButton(_ tab: AppTab) -> some View {
         let isActive = selectedTab == tab
         return Button {
-            withAnimation(.easeInOut(duration: 0.24)) {
+            withAnimation(reduceMotion ? nil : Animation.easeInOut(duration: 0.24)) {
                 selectedTab = tab
             }
         } label: {
@@ -91,7 +90,9 @@ struct FloatingGlassBar: View {
             .contentShape(.capsule)
         }
         .buttonStyle(PressScaleButtonStyle(pressedScale: 0.94))
+        .help(tab.title)
         .accessibilityLabel(tab.title)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     private var searchCenterButton: some View {
@@ -116,8 +117,8 @@ struct FloatingGlassBar: View {
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(.white)
             }
-            .scaleEffect(searchHovered ? 1.07 : 1.0)
-            .animation(LightsOutMotion.crisp, value: searchHovered)
+            .scaleEffect(searchHovered && !reduceMotion ? 1.07 : 1.0)
+            .animation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp, value: searchHovered)
         }
         .buttonStyle(PressScaleButtonStyle(pressedScale: 0.91))
         .onHover { hovering in
@@ -128,7 +129,7 @@ struct FloatingGlassBar: View {
     }
 
     private var activeColor: Color {
-        scheme == .dark ? LightsOutTheme.accentBright : Color(red: 0.82, green: 0.41, blue: 0.04)
+        LightsOutTheme.accentText(for: scheme)
     }
 
     private var inactiveColor: Color {

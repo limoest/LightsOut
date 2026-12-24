@@ -1,8 +1,11 @@
+import AppKit
 import SwiftUI
 
 struct SpotlightSearchOverlay: View {
     @Environment(AppStore.self) private var store
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var query: String = ""
     @State private var results: [NetdiskResult] = []
@@ -13,7 +16,37 @@ struct SpotlightSearchOverlay: View {
     @State private var selectedSourceID: UUID? = nil
     @State private var hasSearched: Bool = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var parseTask: Task<Void, Never>?
+    /// Bumped whenever a share parse is superseded or cancelled, so a stale
+    /// parse can never pop the detail sheet after the user moved on.
+    @State private var parseGeneration: Int = 0
+    /// Keyboard-selected row within `filteredResults` (nil = none).
+    @State private var selectedIndex: Int? = nil
+    /// Last keyword actually searched; Return opens the selected row only
+    /// while the field still shows this exact query, otherwise it searches.
+    @State private var lastSubmittedQuery: String = ""
     @FocusState private var isFieldFocused: Bool
+
+    private enum BodyState: Equatable {
+        case idle, searching, results, empty
+    }
+
+    private var bodyState: BodyState {
+        if isSearching { return .searching }
+        if !filteredResults.isEmpty { return .results }
+        if hasSearched { return .empty }
+        return .idle
+    }
+
+    private var panelAnimation: Animation {
+        reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.fluid
+    }
+
+    /// True while an IME composition (e.g. pinyin candidates) is in flight;
+    /// arrow/return keys belong to the input method then, never to us.
+    private var isComposingText: Bool {
+        (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+    }
 
     private let filters = ["全部", "夸克", "4K", "HDR", "杜比", "原画"]
     private let aggregator = SearchAggregator()
@@ -44,6 +77,13 @@ struct SpotlightSearchOverlay: View {
     }
 
     var body: some View {
+        // Cap the panel by the available window height: header + switcher /
+        // banner / filter rows + a fixed 420 body overflowed the 600 pt
+        // minimum window height. The body area (a ScrollView in every
+        // state) absorbs the squeeze; chrome rows keep their size.
+        GeometryReader { proxy in
+            let panelMaxHeight = max(300, proxy.size.height - 88)
+            let bodyMaxHeight = min(420, max(160, panelMaxHeight - 220))
         VStack(spacing: 0) {
                 // Search header
                 HStack(spacing: 12) {
@@ -65,23 +105,40 @@ struct SpotlightSearchOverlay: View {
                         .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
                         .focused($isFieldFocused)
                         .onSubmit {
-                            submitQuery()
+                            handleReturnKey()
+                        }
+                        .onKeyPress(.downArrow) {
+                            moveSelection(by: 1) ? .handled : .ignored
+                        }
+                        .onKeyPress(.upArrow) {
+                            moveSelection(by: -1) ? .handled : .ignored
+                        }
+                        .onKeyPress(keys: ["n", "p"], phases: .down) { press in
+                            guard press.modifiers.contains(.control) else { return .ignored }
+                            return moveSelection(by: press.key.character == "n" ? 1 : -1) ? .handled : .ignored
                         }
 
                     if !query.isEmpty {
                         Button {
                             searchTask?.cancel()
+                            cancelParse()
                             isSearching = false
                             query = ""
                             results = []
                             searchErrors = []
+                            selectedFilter = "全部"
                             hasSearched = false
+                            selectedIndex = nil
+                            lastSubmittedQuery = ""
+                            isFieldFocused = true
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 16))
                                 .foregroundStyle(LightsOutTheme.secondaryText(for: scheme).opacity(0.65))
                         }
                         .buttonStyle(.plain)
+                        .help("清空搜索")
+                        .accessibilityLabel("清空搜索")
                     }
 
                     Button {
@@ -95,6 +152,8 @@ struct SpotlightSearchOverlay: View {
                             .background(LightsOutTheme.accentGradient(), in: .capsule)
                     }
                     .buttonStyle(.plain)
+                    .help(detectedShare != nil ? "解析分享链接" : "搜索")
+                    .accessibilityLabel(detectedShare != nil ? "解析分享链接" : "搜索")
                     .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSearching || isParsingShare)
 
                     Button {
@@ -111,6 +170,8 @@ struct SpotlightSearchOverlay: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .help("关闭搜索（Esc）")
+                    .accessibilityLabel("关闭搜索")
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 16)
@@ -119,6 +180,7 @@ struct SpotlightSearchOverlay: View {
 
                 // Multi-source switcher (only visible when 2+ sources are enabled)
                 if enabledSources.count >= 2 && detectedShare == nil {
+                    VStack(spacing: 0) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             sourceSwitchChip(title: "全部源 (\(enabledSources.count))", sourceID: nil)
@@ -130,6 +192,8 @@ struct SpotlightSearchOverlay: View {
                         .padding(.vertical, 8)
                     }
                     Divider().opacity(0.35)
+                    }
+                    .transition(.opacity.combined(with: .offset(y: -6)))
                 }
 
                 // Detected Quark share link banner
@@ -164,46 +228,58 @@ struct SpotlightSearchOverlay: View {
                             .background(CloudDriveProvider.quark.accentColor, in: .capsule)
                         }
                         .buttonStyle(.plain)
+                        .help("解析这个分享链接")
+                        .accessibilityLabel("立即解析分享链接")
+                        .disabled(isParsingShare)
                     }
                     .padding(14)
                     .background(CloudDriveProvider.quark.accentColor.opacity(scheme == .dark ? 0.14 : 0.08))
+                    .transition(.opacity.combined(with: .offset(y: -6)))
                 }
 
                 // Filter chips when showing results
                 if !results.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(filters, id: \.self) { chip in
-                                let active = selectedFilter == chip
-                                Button {
-                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
-                                        selectedFilter = chip
+                    VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(filters, id: \.self) { chip in
+                                    let active = selectedFilter == chip
+                                    Button {
+                                        withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp) {
+                                            selectedFilter = chip
+                                            selectedIndex = filteredResults.isEmpty ? nil : 0
+                                        }
+                                        isFieldFocused = true
+                                    } label: {
+                                        Text(chip)
+                                            .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                            .foregroundStyle(active ? .white : LightsOutTheme.secondaryText(for: scheme))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                active ? LightsOutTheme.accent : LightsOutTheme.subtleCard(for: scheme),
+                                                in: .capsule
+                                            )
                                     }
-                                } label: {
-                                    Text(chip)
-                                        .font(.system(size: 12, weight: active ? .semibold : .medium))
-                                        .foregroundStyle(active ? .white : LightsOutTheme.secondaryText(for: scheme))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 5)
-                                        .background(
-                                            active ? LightsOutTheme.accent : LightsOutTheme.subtleCard(for: scheme),
-                                            in: .capsule
-                                        )
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
-                            Spacer()
-                            Text("共 \(filteredResults.count) 条")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                            .padding(.vertical, 10)
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
+                        Text("共 \(filteredResults.count) 条")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                            .fixedSize()
                     }
+                    .padding(.horizontal, 18)
                     Divider().opacity(0.35)
+                    }
+                    .transition(.opacity.combined(with: .offset(y: -6)))
                 }
 
-                // Body area
+                // Body area: four states crossfade, panel height springs.
+                Group {
                 if isSearching {
                     VStack(spacing: 12) {
                         ProgressView()
@@ -212,64 +288,79 @@ struct SpotlightSearchOverlay: View {
                             .font(.system(size: 13))
                             .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
                     }
-                    .frame(maxWidth: .infinity, minHeight: 320, maxHeight: 320)
+                    .frame(maxWidth: .infinity, minHeight: min(320, bodyMaxHeight), maxHeight: min(320, bodyMaxHeight))
+                    .transition(.opacity)
                 } else if !filteredResults.isEmpty {
+                    ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
                             if !searchErrors.isEmpty {
                                 searchErrorBanner
                             }
                             LazyVStack(spacing: 8) {
-                                ForEach(filteredResults) { result in
-                                    resultRow(result)
+                                ForEach(Array(filteredResults.enumerated()), id: \.element.id) { index, result in
+                                    resultRow(result, isSelected: index == selectedIndex)
+                                        .id(result.id)
                                 }
                             }
+                            .animation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp, value: selectedFilter)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
                         }
                     }
-                    .frame(maxHeight: 420)
-                } else if hasSearched {
-                    VStack(spacing: 12) {
-                        if !searchErrors.isEmpty {
-                            searchErrorBanner
-                                .padding(.bottom, 8)
+                    .onChange(of: selectedIndex) { _, newValue in
+                        guard let newValue, filteredResults.indices.contains(newValue) else { return }
+                        withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp) {
+                            proxy.scrollTo(filteredResults[newValue].id, anchor: .center)
                         }
-                        Spacer(minLength: 0)
-                        VStack(spacing: 10) {
-                            Image(systemName: store.settings.searchSources.filter(\.isEnabled).isEmpty ? "tray" : "magnifyingglass")
-                                .font(.system(size: 32))
-                                .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
-                            if store.settings.searchSources.filter(\.isEnabled).isEmpty {
-                                Text("尚未配置搜索源")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                                Text("你可以直接粘贴夸克分享链接立即解析，或前往「我的 → 搜索」添加第三方聚合 / CMS 接口。")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                                    .multilineTextAlignment(.center)
-                                    .frame(maxWidth: 420)
-                                Button("去添加搜索源") {
-                                    dismiss()
-                                    withAnimation(.easeInOut(duration: 0.24)) {
-                                        store.selectedTab = .settings
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(LightsOutTheme.accent)
-                                .padding(.top, 4)
-                            } else {
-                                Text("没有找到匹配的资源")
-                                    .font(.system(size: 14.5, weight: .semibold))
-                                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                                Text("可以换个关键词，或尝试切换到「全部」筛选。")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
-                            }
-                        }
-                        Spacer(minLength: 0)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 320, maxHeight: 360)
+                    }
+                    .frame(maxHeight: bodyMaxHeight)
+                    .transition(.opacity)
+                } else if hasSearched {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            if !searchErrors.isEmpty {
+                                searchErrorBanner
+                                    .padding(.bottom, 8)
+                            }
+                            VStack(spacing: 10) {
+                                Image(systemName: store.settings.searchSources.filter(\.isEnabled).isEmpty ? "tray" : "magnifyingglass")
+                                    .font(.system(size: 32))
+                                    .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
+                                if store.settings.searchSources.filter(\.isEnabled).isEmpty {
+                                    Text("尚未配置搜索源")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                                    Text("你可以直接粘贴夸克分享链接立即解析，或前往「我的 → 搜索」添加第三方聚合 / CMS 接口。")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                        .multilineTextAlignment(.center)
+                                        .frame(maxWidth: 420)
+                                    Button("去添加搜索源") {
+                                        dismiss()
+                                        withAnimation(.easeInOut(duration: 0.24)) {
+                                            store.selectedTab = .settings
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(LightsOutTheme.accent)
+                                    .padding(.top, 4)
+                                } else {
+                                    Text("没有找到匹配的资源")
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                                    Text("可以换个关键词，或尝试切换到「全部」筛选。")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                                }
+                            }
+                            .padding(.vertical, searchErrors.isEmpty ? 64 : 24)
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: min(280, bodyMaxHeight), maxHeight: min(380, bodyMaxHeight))
+                    .transition(.opacity)
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
@@ -290,10 +381,18 @@ struct SpotlightSearchOverlay: View {
                                     .foregroundStyle(LightsOutTheme.tertiaryText(for: scheme))
                                     .buttonStyle(.plain)
                                 }
-                                FlowChipRow(chips: store.settings.recentSearches) { chip in
-                                    query = chip
-                                    submitQuery()
-                                }
+                                FlowChipRow(
+                                    chips: store.settings.recentSearches,
+                                    onTap: { chip in
+                                        query = chip
+                                        submitQuery()
+                                    },
+                                    onDelete: { chip in
+                                        withAnimation(panelAnimation) {
+                                            store.settings.recentSearches.removeAll(where: { $0 == chip })
+                                        }
+                                    }
+                                )
                             }
 
                             HStack(spacing: 10) {
@@ -321,20 +420,26 @@ struct SpotlightSearchOverlay: View {
                         }
                         .padding(18)
                     }
-                    .frame(maxHeight: 420)
+                    .frame(maxHeight: bodyMaxHeight)
+                    .transition(.opacity)
                 }
+                }
+                .animation(panelAnimation, value: bodyState)
             }
-            .frame(width: 700)
+            .animation(panelAnimation, value: detectedShare != nil)
+            .animation(panelAnimation, value: !results.isEmpty)
+            .containerRelativeFrame(.horizontal) { length, _ in
+                min(700, max(300, length - 64))
+            }
+            .frame(maxHeight: panelMaxHeight)
             .background {
+                // Single tinted layer (no material buried under an opaque
+                // overlay); fully opaque under Reduce Transparency.
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(.regularMaterial)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .fill(
-                                scheme == .dark
-                                    ? Color(red: 0.09, green: 0.10, blue: 0.13).opacity(0.84)
-                                    : Color.white.opacity(0.88)
-                            )
+                    .fill(
+                        scheme == .dark
+                            ? Color(red: 0.09, green: 0.10, blue: 0.13).opacity(reduceTransparency ? 1 : 0.92)
+                            : Color.white.opacity(reduceTransparency ? 1 : 0.94)
                     )
             }
             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
@@ -349,6 +454,8 @@ struct SpotlightSearchOverlay: View {
             .shadow(color: Color.black.opacity(scheme == .dark ? 0.55 : 0.22), radius: 38, y: 18)
             .padding(.horizontal, 28)
             .padding(.bottom, 40)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
         .onAppear {
             if !store.pendingSearchQuery.isEmpty {
                 query = store.pendingSearchQuery
@@ -357,9 +464,23 @@ struct SpotlightSearchOverlay: View {
             }
             isFieldFocused = true
         }
+        .onChange(of: query) { _, newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines) != lastSubmittedQuery {
+                selectedIndex = nil
+            }
+        }
         .onKeyPress(.escape) {
+            // While an IME composition is in flight, Esc cancels the
+            // composition/candidates — it must not close the overlay.
+            guard !isComposingText else { return .ignored }
             dismiss()
             return .handled
+        }
+        .onDisappear {
+            // Covers dismissal paths that bypass dismiss() (e.g. tapping outside):
+            // nothing may pop up after the overlay is gone.
+            searchTask?.cancel()
+            cancelParse()
         }
     }
 
@@ -388,12 +509,29 @@ struct SpotlightSearchOverlay: View {
                         .strokeBorder(Color.orange.opacity(scheme == .dark ? 0.32 : 0.24), lineWidth: 0.7)
                 )
             }
+            if !lastSubmittedQuery.isEmpty && !isSearching {
+                HStack {
+                    Spacer()
+                    Button {
+                        query = lastSubmittedQuery
+                        submitQuery()
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(.orange)
+                    .help("重新搜索「\(lastSubmittedQuery)」")
+                    .accessibilityLabel("重试搜索")
+                }
+            }
         }
         .padding(.horizontal, 18)
         .padding(.top, 12)
     }
 
-    private func resultRow(_ result: NetdiskResult) -> some View {
+    private func resultRow(_ result: NetdiskResult, isSelected: Bool = false) -> some View {
         Button {
             openResult(result)
         } label: {
@@ -446,12 +584,50 @@ struct SpotlightSearchOverlay: View {
             }
             .padding(11)
             .background(
-                scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035),
+                isSelected
+                    ? LightsOutTheme.accent.opacity(scheme == .dark ? 0.20 : 0.14)
+                    : (scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)),
                 in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(isSelected ? LightsOutTheme.accent.opacity(0.55) : Color.clear, lineWidth: 1)
             )
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
+        .help(result.title)
+        .accessibilityLabel("\(result.title)，\(result.provider.displayName)")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .contextMenu {
+            Button("打开") { openResult(result) }
+            if let shareURL = result.shareURL, !shareURL.isEmpty {
+                Divider()
+                Button("复制分享链接") {
+                    copyToPasteboard(shareURL, toast: "已复制分享链接")
+                }
+                if let passcode = result.passcode, !passcode.isEmpty {
+                    Button("复制链接与提取码") {
+                        copyToPasteboard("\(shareURL) 提取码: \(passcode)", toast: "已复制链接与提取码")
+                    }
+                    Button("复制提取码") {
+                        copyToPasteboard(passcode, toast: "已复制提取码")
+                    }
+                }
+            }
+            if let directPlayURL = result.directPlayURL, !directPlayURL.isEmpty {
+                Divider()
+                Button("复制播放链接") {
+                    copyToPasteboard(directPlayURL, toast: "已复制播放链接")
+                }
+            }
+        }
+    }
+
+    private func copyToPasteboard(_ text: String, toast: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        store.showToast(toast)
     }
 
     private func quickTipCard(icon: String, title: String, detail: String) -> some View {
@@ -486,11 +662,14 @@ struct SpotlightSearchOverlay: View {
             return
         }
 
-        store.addRecentSearch(trimmed)
         searchTask?.cancel()
+        cancelParse()
         isSearching = true
         hasSearched = true
         searchErrors = []
+        selectedFilter = "全部"
+        selectedIndex = nil
+        lastSubmittedQuery = trimmed
         let targetSources = activeSearchSources
         let onlyQuark = store.settings.onlyFilterQuarkByDefault
 
@@ -504,7 +683,42 @@ struct SpotlightSearchOverlay: View {
             results = outcome.results
             searchErrors = outcome.errors
             isSearching = false
+            // Only successful searches earn a recent-search entry.
+            if !outcome.results.isEmpty {
+                store.addRecentSearch(trimmed)
+                selectedIndex = filteredResults.isEmpty ? nil : 0
+            } else {
+                selectedIndex = nil
+            }
         }
+    }
+
+    /// Return opens the keyboard-selected row when the field still shows
+    /// the searched query; otherwise it runs a fresh search. IME
+    /// composition returns never reach here as submit, and we double-check.
+    private func handleReturnKey() {
+        guard !isComposingText else { return }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isSearching,
+           trimmed == lastSubmittedQuery,
+           let selectedIndex,
+           filteredResults.indices.contains(selectedIndex) {
+            openResult(filteredResults[selectedIndex])
+            return
+        }
+        submitQuery()
+    }
+
+    /// Moves the keyboard selection; returns false when the key should
+    /// fall through to the text field (composing, or no results).
+    private func moveSelection(by delta: Int) -> Bool {
+        guard !isComposingText, !filteredResults.isEmpty else { return false }
+        let current = selectedIndex ?? (delta > 0 ? -1 : 0)
+        let next = min(max(current + delta, 0), filteredResults.count - 1)
+        withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp) {
+            selectedIndex = next
+        }
+        return true
     }
 
     private func sourceSwitchChip(title: String, sourceID: UUID?) -> some View {
@@ -517,10 +731,11 @@ struct SpotlightSearchOverlay: View {
             if hasSearched && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 submitQuery()
             }
+            isFieldFocused = true
         } label: {
             Text(title)
                 .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? LightsOutTheme.accent : LightsOutTheme.secondaryText(for: scheme))
+                .foregroundStyle(active ? LightsOutTheme.accentText(for: scheme) : LightsOutTheme.secondaryText(for: scheme))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(
@@ -529,18 +744,33 @@ struct SpotlightSearchOverlay: View {
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? [.isSelected] : [])
+    }
+
+    /// Invalidates any in-flight share parse: its result must not touch UI state.
+    private func cancelParse() {
+        parseGeneration += 1
+        parseTask?.cancel()
+        parseTask = nil
+        isParsingShare = false
     }
 
     private func parsePastedShare(_ urlString: String, passcode: String?) {
+        // Ignore repeat taps / Enter while a parse is already running.
+        guard !isParsingShare else { return }
         guard let cookie = store.quarkCookie, !cookie.isEmpty else {
             store.showToast("请先登录网盘账号后再解析分享链接", isError: true)
             store.isQuarkLoginPresented = true
             return
         }
         isParsingShare = true
-        Task {
+        parseGeneration += 1
+        let generation = parseGeneration
+        parseTask = Task {
             do {
                 let listing = try await QuarkClient.shared.parseShare(urlString: urlString, passcode: passcode, cookie: cookie)
+                guard !Task.isCancelled else { return }
                 let parsed = TitleParser.parse(listing.title)
                 let episodes = listing.files.enumerated().map { idx, file in
                     MediaEpisode(
@@ -590,18 +820,27 @@ struct SpotlightSearchOverlay: View {
                     backdropURL: scraped?.backdropURL,
                     tmdbID: scraped?.tmdbID,
                     sourceLines: [line],
-                    paletteSeed: PaletteSeed.cinemaPresets[abs(listing.pwdID.hashValue) % PaletteSeed.cinemaPresets.count]
+                    paletteSeed: PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(listing.pwdID) % UInt64(PaletteSeed.cinemaPresets.count))]
                 )
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    // Superseded or dismissed while parsing: drop the result.
+                    guard generation == parseGeneration else { return }
                     isParsingShare = false
+                    parseTask = nil
                     withAnimation(.easeInOut(duration: 0.26)) {
                         store.isSearchPresented = false
                         store.selectedMediaDetail = item
                     }
+                    if listing.truncated {
+                        store.showToast("分享内容较多，可能未全部显示")
+                    }
                 }
             } catch {
                 await MainActor.run {
+                    guard generation == parseGeneration else { return }
                     isParsingShare = false
+                    parseTask = nil
                     store.showToast(error.localizedDescription, isError: true)
                 }
             }
@@ -609,8 +848,10 @@ struct SpotlightSearchOverlay: View {
     }
 
     private func openResult(_ result: NetdiskResult) {
+        cancelParse()
         let grouped = results.filter { $0.cleanTitle.caseInsensitiveCompare(result.cleanTitle) == .orderedSame }
-        let lines = (grouped.isEmpty ? [result] : grouped).map { res in
+        let ordered = [result] + grouped.filter { $0.id != result.id }
+        let lines = ordered.map { res in
             MediaSourceLine(
                 id: res.id,
                 title: res.title,
@@ -638,7 +879,7 @@ struct SpotlightSearchOverlay: View {
             posterURL: result.posterURL,
             backdropURL: result.posterURL,
             sourceLines: lines,
-            paletteSeed: PaletteSeed.cinemaPresets[abs(result.cleanTitle.hashValue) % PaletteSeed.cinemaPresets.count]
+            paletteSeed: PaletteSeed.cinemaPresets[Int(StableID.fnv1a64(result.cleanTitle) % UInt64(PaletteSeed.cinemaPresets.count))]
         )
         withAnimation(.easeInOut(duration: 0.26)) {
             store.isSearchPresented = false
@@ -648,6 +889,7 @@ struct SpotlightSearchOverlay: View {
 
     private func dismiss() {
         searchTask?.cancel()
+        cancelParse()
         withAnimation(.easeInOut(duration: 0.26)) {
             store.isSearchPresented = false
         }
@@ -657,25 +899,69 @@ struct SpotlightSearchOverlay: View {
 private struct FlowChipRow: View {
     let chips: [String]
     let onTap: (String) -> Void
-    @Environment(\.colorScheme) private var scheme
+    let onDelete: (String) -> Void
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(chips, id: \.self) { chip in
-                    Button {
-                        onTap(chip)
-                    } label: {
-                        Text(chip)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
-                    }
-                    .buttonStyle(.plain)
+                    RecentSearchChip(title: chip, onTap: { onTap(chip) }, onDelete: { onDelete(chip) })
                 }
             }
+            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: chips)
+        }
+    }
+}
+
+private struct RecentSearchChip: View {
+    let title: String
+    let onTap: () -> Void
+    let onDelete: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onTap) {
+                Text(title)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .help("搜索「\(title)」")
+            .accessibilityLabel("搜索 \(title)")
+
+            if isHovering {
+                Button(action: onDelete) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
+                        .frame(width: 16, height: 16)
+                        .background(
+                            scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.08),
+                            in: .circle
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("删除这条记录")
+                .accessibilityLabel("删除最近搜索 \(title)")
+                .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, isHovering ? 5 : 12)
+        .padding(.vertical, 6)
+        .background(LightsOutTheme.subtleCard(for: scheme), in: .capsule)
+        .onHover { hovering in
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                isHovering = hovering
+            }
+        }
+        .contextMenu {
+            Button("搜索") { onTap() }
+            Divider()
+            Button("删除这条记录", role: .destructive) { onDelete() }
         }
     }
 }

@@ -12,7 +12,17 @@ struct OnboardingSheet: View {
     let onFinish: () -> Void
 
     @State private var step: Int = 0
+    /// +1 when moving forward, -1 when going back; drives the slide
+    /// direction of the step transition.
+    @State private var stepDirection: Int = 1
     private let totalSteps = 5
+
+    private func goToStep(_ newStep: Int) {
+        stepDirection = newStep >= step ? 1 : -1
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            step = newStep
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -21,7 +31,7 @@ struct OnboardingSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: isUpdateMode ? "sparkles" : "lightswitch.off")
                         .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(LightsOutTheme.accentBright)
+                        .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                     Text(isUpdateMode ? "版本更新 v\(AppVersionInfo.currentVersion)" : "欢迎使用关灯 v\(AppVersionInfo.currentVersion)")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(LightsOutTheme.secondaryText(for: scheme))
@@ -60,6 +70,11 @@ struct OnboardingSheet: View {
                         readyAndChangelogStep
                     }
                 }
+                .id(step)
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .offset(x: 28 * CGFloat(stepDirection))),
+                    removal: .opacity.combined(with: .offset(x: -28 * CGFloat(stepDirection)))
+                ))
                 .frame(maxWidth: .infinity, minHeight: 380, alignment: step == 0 ? .center : .topLeading)
                 .padding(.horizontal, 28)
                 .padding(.vertical, 10)
@@ -74,15 +89,16 @@ struct OnboardingSheet: View {
                 HStack(spacing: 7) {
                     ForEach(0..<totalSteps, id: \.self) { idx in
                         Button {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                                step = idx
-                            }
+                            goToStep(idx)
                         } label: {
                             Capsule()
                                 .fill(idx == step ? LightsOutTheme.accent : LightsOutTheme.tertiaryText(for: scheme).opacity(0.35))
                                 .frame(width: idx == step ? 22 : 7, height: 7)
+                                .animation(.spring(response: 0.34, dampingFraction: 0.88), value: step)
                         }
                         .buttonStyle(.plain)
+                        .help("第 \(idx + 1) 步")
+                        .accessibilityLabel("引导第 \(idx + 1) 步，共 \(totalSteps) 步")
                     }
                 }
 
@@ -90,9 +106,7 @@ struct OnboardingSheet: View {
 
                 if step > 0 {
                     Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            step -= 1
-                        }
+                        goToStep(step - 1)
                     } label: {
                         Text("上一步")
                             .font(.system(size: 13, weight: .medium))
@@ -107,9 +121,7 @@ struct OnboardingSheet: View {
 
                 Button {
                     if step + 1 < totalSteps {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            step += 1
-                        }
+                        goToStep(step + 1)
                     } else {
                         onFinish()
                     }
@@ -131,7 +143,7 @@ struct OnboardingSheet: View {
         .frame(width: 680, height: 568)
         .background(LightsOutTheme.canvas(for: scheme))
         .environment(\.colorScheme, scheme)
-        .preferredColorScheme(scheme)
+        .preferredColorScheme(store.settings.appearance.colorScheme)
     }
 
     // MARK: - Step 0: Welcome & Theme
@@ -180,7 +192,7 @@ struct OnboardingSheet: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("本次更新亮点")
                         .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(LightsOutTheme.accent)
+                        .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                     ForEach(AppVersionInfo.releaseNotes, id: \.self) { note in
                         HStack(alignment: .top, spacing: 8) {
                             Circle().fill(LightsOutTheme.accent).frame(width: 5, height: 5).padding(.top, 6)
@@ -215,11 +227,16 @@ struct OnboardingSheet: View {
             ) {
                 Button(store.hasQuarkCookie ? "已登录" : "立即登录") {
                     onFinish()
-                    store.isQuarkLoginPresented = true
+                    // Let the onboarding sheet finish dismissing before presenting the login sheet.
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(320))
+                        store.isQuarkLoginPresented = true
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(CloudDriveProvider.quark.accentColor)
                 .controlSize(.small)
+                .disabled(store.hasQuarkCookie)
             }
 
             guideCard(
@@ -347,12 +364,12 @@ struct OnboardingSheet: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text("v\(AppVersionInfo.currentVersion) 更新内容")
                     .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(LightsOutTheme.accent)
+                    .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                 ForEach(AppVersionInfo.releaseNotes, id: \.self) { note in
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 11.5))
-                            .foregroundStyle(LightsOutTheme.accent)
+                            .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                             .padding(.top, 2)
                         Text(note)
                             .font(.system(size: 12))
@@ -439,7 +456,7 @@ struct OnboardingSheet: View {
                 Link(destination: externalURL) {
                     Label(externalLabel, systemImage: "arrow.up.right")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(LightsOutTheme.accent)
+                        .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(LightsOutTheme.accent.opacity(0.12), in: .capsule)

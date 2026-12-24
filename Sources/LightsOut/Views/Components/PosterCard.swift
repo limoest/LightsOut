@@ -1,13 +1,27 @@
+import AppKit
 import SwiftUI
 
 struct PosterCard: View {
     let item: MediaItem
     var progress: Double?
     var subtitleOverride: String?
-    var width: CGFloat = 166
+    /// Fixed card width for horizontal rows; `nil` (default) fills the
+    /// grid column so the poster wall stays evenly spaced at any window width.
+    var width: CGFloat? = nil
+    /// Optional favourite state/action for the context menu; call sites that
+    /// don't provide them simply don't show that menu item.
+    var isFavorite: Bool = false
+    var onToggleFavorite: (() -> Void)? = nil
+    /// Optional extra context-menu section (e.g. Douban mark actions on
+    /// the tracking tabs), shown between the favourite item and
+    /// 复制标题， separated by dividers. A closure returning `AnyView`
+    /// keeps PosterCard non-generic for its other call sites; nesting a
+    /// second `.contextMenu` would replace this one instead of adding.
+    var extraContextMenu: (() -> AnyView)? = nil
     let onTap: () -> Void
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
@@ -21,32 +35,31 @@ struct PosterCard: View {
                         subtitle: item.year.map(String.init) ?? item.kind.label,
                         palette: item.paletteSeed
                     )
-                    .scaleEffect(isHovered ? 1.07 : 1.0)
-                    .frame(width: width, height: width * 1.46)
-                    .clipped()
 
-                    // Soft edge blur / vignette + centered play glyph on hover
-                    if isHovered {
-                        Rectangle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [.clear, Color.black.opacity(0.42)],
-                                    center: .center,
-                                    startRadius: width * 0.22,
-                                    endRadius: width * 0.88
-                                )
+                    // Vignette + play glyph stay resident and only fade/scale
+                    // via opacity, so hovering never builds a new glassEffect.
+                    Rectangle()
+                        .fill(
+                            RadialGradient(
+                                colors: [.clear, Color.black.opacity(0.42)],
+                                center: .center,
+                                startRadius: 40,
+                                endRadius: 160
                             )
-                            .transition(.opacity)
+                        )
+                        .opacity(isHovered ? 1 : 0)
+                        .allowsHitTesting(false)
 
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 48, height: 48)
-                            .glassEffect(.regular.interactive(), in: .circle)
-                            .environment(\.colorScheme, .dark)
-                            .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
-                            .transition(.scale(scale: 0.86).combined(with: .opacity))
-                    }
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                        .glassEffect(.regular, in: .circle)
+                        .environment(\.colorScheme, .dark)
+                        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+                        .opacity(isHovered ? 1 : 0)
+                        .scaleEffect(isHovered || reduceMotion ? 1 : 0.86)
+                        .allowsHitTesting(false)
 
                     // Top-right badge (rating or 4K)
                     if let badge = topBadgeText {
@@ -85,7 +98,8 @@ struct PosterCard: View {
                         }
                     }
                 }
-                .frame(width: width, height: width * 1.46)
+                .aspectRatio(1 / 1.46, contentMode: .fit)
+                .frame(maxWidth: width ?? .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -94,16 +108,17 @@ struct PosterCard: View {
                             lineWidth: isHovered ? 1.2 : 0.7
                         )
                 )
-                // Soft ambient shadow + subtle blurred halo tinted by the poster's accent color on hover
+                // Fixed-radius shadows; only opacity animates on hover, so
+                // sweeping across the poster wall doesn't rebuild blur passes.
                 .shadow(
                     color: Color(hex: item.paletteSeed.accentHex).opacity(isHovered ? 0.34 : 0.0),
-                    radius: isHovered ? 16 : 0,
-                    y: isHovered ? 6 : 0
+                    radius: 16,
+                    y: 6
                 )
                 .shadow(
-                    color: Color.black.opacity(isHovered ? (scheme == .dark ? 0.62 : 0.28) : (scheme == .dark ? 0.32 : 0.11)),
-                    radius: isHovered ? 20 : 10,
-                    y: isHovered ? 12 : 5
+                    color: Color.black.opacity(isHovered ? (scheme == .dark ? 0.55 : 0.24) : (scheme == .dark ? 0.32 : 0.11)),
+                    radius: 16,
+                    y: 8
                 )
 
                 VStack(alignment: .leading, spacing: 2.5) {
@@ -111,6 +126,7 @@ struct PosterCard: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(LightsOutTheme.primaryText(for: scheme))
                         .lineLimit(1)
+                        .help(item.title)
 
                     HStack(spacing: 6) {
                         Text(subtitleOverride ?? defaultMetaLine)
@@ -127,18 +143,47 @@ struct PosterCard: View {
                         }
                     }
                 }
-                .frame(width: width, alignment: .leading)
+                .frame(maxWidth: width ?? .infinity, alignment: .leading)
             }
             .frame(width: width)
-            .scaleEffect(isHovered ? 1.032 : 1.0)
-            .offset(y: isHovered ? -4 : 0)
-            .zIndex(isHovered ? 2 : 0)
-            .animation(LightsOutMotion.crisp, value: isHovered)
+            .frame(maxWidth: width ?? .infinity)
+            // One restrained lift; reduce-motion keeps only border/shadow.
+            .scaleEffect(isHovered && !reduceMotion ? 1.02 : 1.0)
+            .offset(y: isHovered && !reduceMotion ? -2 : 0)
+            .animation(reduceMotion ? .easeInOut(duration: 0.15) : LightsOutMotion.crisp, value: isHovered)
         }
         .buttonStyle(PressScaleButtonStyle(pressedScale: 0.965))
+        .zIndex(isHovered ? 2 : 0)
         .onHover { hovering in
             isHovered = hovering
         }
+        .contextMenu {
+            Button {
+                onTap()
+            } label: {
+                Label("播放 / 打开", systemImage: "play.fill")
+            }
+            if let onToggleFavorite {
+                Button {
+                    onToggleFavorite()
+                } label: {
+                    Label(isFavorite ? "取消追剧" : "加入追剧", systemImage: isFavorite ? "bookmark.slash" : "bookmark")
+                }
+            }
+            if let extraContextMenu {
+                Divider()
+                extraContextMenu()
+                Divider()
+            }
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(item.title, forType: .string)
+            } label: {
+                Label("复制标题", systemImage: "doc.on.doc")
+            }
+        }
+        .accessibilityLabel("\(item.title)，\(subtitleOverride ?? defaultMetaLine)")
+        .accessibilityHint("打开详情")
     }
 
     private var topBadgeText: String? {

@@ -13,48 +13,98 @@ nonisolated struct MetadataMatch: Sendable, Hashable {
 }
 
 nonisolated struct MetadataService {
-    private let session: URLSession
-
-    init() {
+    private static let sharedSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 12
-        self.session = URLSession(configuration: config)
+        config.timeoutIntervalForResource = 20
+        return URLSession(configuration: config)
+    }()
+
+    private let session: URLSession
+
+    init(session: URLSession = MetadataService.sharedSession) {
+        self.session = session
+    }
+
+    /// GET helper with HTTP status validation and one retry on network
+    /// errors / 5xx. The public API still returns []/nil on failure (callers
+    /// treat metadata as best-effort), but failures are now distinguishable
+    /// in the log instead of silently looking like "no match".
+    private func fetchData(_ request: URLRequest, label: String) async -> Data? {
+        var req = request
+        req.timeoutInterval = 10
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return nil }
+            }
+            do {
+                let (data, response) = try await session.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    AppLog.record(.metadata, .error, "\(label) 拉取失败 HTTP \(http.statusCode)")
+                    if (http.statusCode >= 500 || http.statusCode == 429), attempt == 0 {
+                        continue
+                    }
+                    return nil
+                }
+                return data
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    return nil
+                }
+                AppLog.failure(.metadata, "\(label) 拉取", error)
+                if attempt == 1 {
+                    return nil
+                }
+            }
+        }
+        return nil
     }
 
     func fetchHomeTrending(mode: MetadataMode, tmdbAPIKey: String, proxyURL: String) async -> [MediaItem] {
-        guard mode == .tmdb, !tmdbAPIKey.isEmpty else { return [] }
-        let base = normalizedTMDBBase(proxyURL: proxyURL)
-        var components = URLComponents(string: "\(base)/trending/all/week")
-        var queryItems = [URLQueryItem(name: "language", value: "zh-CN")]
-        if !isBearerToken(tmdbAPIKey) {
-            queryItems.append(URLQueryItem(name: "api_key", value: tmdbAPIKey))
+        let cleanKey = normalizedAPIKey(tmdbAPIKey)
+        guard mode == .tmdb, !cleanKey.isEmpty else { return [] }
+        guard var components = tmdbURLComponents(proxyURL: proxyURL, endpointPath: "/trending/all/week") else {
+            return []
         }
-        components?.queryItems = queryItems
-        guard let url = components?.url else { return [] }
+        var queryItems = components.queryItems ?? []
+        queryItems.append(URLQueryItem(name: "language", value: "zh-CN"))
+        if !isBearerToken(cleanKey) {
+            queryItems.append(URLQueryItem(name: "api_key", value: cleanKey))
+        }
+        components.queryItems = queryItems
+        guard let url = components.url else { return [] }
 
         var request = URLRequest(url: url)
-        if isBearerToken(tmdbAPIKey) {
-            request.setValue("Bearer \(tmdbAPIKey)", forHTTPHeaderField: "Authorization")
+        if isBearerToken(cleanKey) {
+            request.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
         }
 
-        guard let (data, _) = try? await session.data(for: request),
+        guard let data = await fetchData(request, label: "TMDB trending"),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = json["results"] as? [[String: Any]] else {
             return []
         }
 
-        return results.prefix(12).enumerated().compactMap { idx, dict in
+        // Filter out `person` entries before taking top 12 so actors never
+        // appear as posterless movies in the Home showcase.
+        let mediaOnly = results.filter {
+            let t = ($0["media_type"] as? String) ?? ""
+            return t == "movie" || t == "tv"
+        }
+
+        return mediaOnly.prefix(12).enumerated().compactMap { idx, dict in
             guard let id = dict["id"] as? Int else { return nil }
             let mediaType = (dict["media_type"] as? String) ?? "movie"
             let title = (dict["title"] as? String) ?? (dict["name"] as? String) ?? ""
             guard !title.isEmpty else { return nil }
             let original = (dict["original_title"] as? String) ?? (dict["original_name"] as? String)
             let overview = (dict["overview"] as? String) ?? "点击搜索按钮，查找网盘中的高清资源。"
-            let vote = (dict["vote_average"] as? Double)
+            let vote = (dict["vote_average"] as? Double).flatMap { $0 > 0 ? ($0 * 10).rounded() / 10 : nil }
             let dateStr = (dict["release_date"] as? String) ?? (dict["first_air_date"] as? String) ?? ""
             let year = Int(dateStr.prefix(4))
-            let poster = (dict["poster_path"] as? String).map { "https://image.tmdb.org/t/p/w780\($0)" }
-            let backdrop = (dict["backdrop_path"] as? String).map { "https://image.tmdb.org/t/p/w1280\($0)" }
+            let poster = tmdbImageURL(path: dict["poster_path"] as? String, size: "w780")
+            let backdrop = tmdbImageURL(path: dict["backdrop_path"] as? String, size: "w1920")
             let palette = PaletteSeed.cinemaPresets[idx % PaletteSeed.cinemaPresets.count]
 
             return MediaItem(
@@ -63,7 +113,7 @@ nonisolated struct MetadataService {
                 subtitle: original,
                 year: year,
                 kind: mediaType == "tv" ? .series : .movie,
-                rating: vote.map { ($0 * 10).rounded() / 10 },
+                rating: vote,
                 overview: overview.isEmpty ? "暂无简介" : overview,
                 genres: [],
                 qualityTags: [],
@@ -93,26 +143,68 @@ nonisolated struct MetadataService {
         return await searchPublicCatalog(title: title, year: year)
     }
 
+    /// Tries clean leading-title candidates extracted from title, subtitle,
+    /// and episode filename (in order) and stops at the first hit with a poster.
+    func scrapeBestMatch(
+        title: String,
+        subtitle: String? = nil,
+        episodeTitle: String? = nil,
+        year: Int? = nil,
+        mode: MetadataMode,
+        tmdbAPIKey: String,
+        proxyURL: String,
+        requirePoster: Bool = true
+    ) async -> MetadataMatch? {
+        let candidates = TitleParser.posterSearchCandidates(
+            title: title,
+            subtitle: subtitle,
+            episodeTitle: episodeTitle,
+            year: year
+        )
+        var fallback: MetadataMatch?
+        for candidate in candidates {
+            guard !Task.isCancelled else { return fallback }
+            guard let match = await scrapeMetadata(
+                title: candidate.query,
+                year: candidate.year,
+                mode: mode,
+                tmdbAPIKey: tmdbAPIKey,
+                proxyURL: proxyURL
+            ) else { continue }
+            if match.posterURL != nil {
+                return match
+            }
+            if fallback == nil {
+                fallback = match
+            }
+        }
+        return requirePoster ? nil : fallback
+    }
+
     private func searchTMDB(title: String, year: Int?, apiKey: String, proxyURL: String) async -> MetadataMatch? {
-        let base = normalizedTMDBBase(proxyURL: proxyURL)
-        var components = URLComponents(string: "\(base)/search/multi")
-        var items = [
+        let cleanKey = normalizedAPIKey(apiKey)
+        guard !cleanKey.isEmpty,
+              var components = tmdbURLComponents(proxyURL: proxyURL, endpointPath: "/search/multi") else {
+            return nil
+        }
+        var items = components.queryItems ?? []
+        items.append(contentsOf: [
             URLQueryItem(name: "query", value: title),
             URLQueryItem(name: "language", value: "zh-CN"),
             URLQueryItem(name: "include_adult", value: "false")
-        ]
-        if !isBearerToken(apiKey) {
-            items.append(URLQueryItem(name: "api_key", value: apiKey))
+        ])
+        if !isBearerToken(cleanKey) {
+            items.append(URLQueryItem(name: "api_key", value: cleanKey))
         }
-        components?.queryItems = items
-        guard let url = components?.url else { return nil }
+        components.queryItems = items
+        guard let url = components.url else { return nil }
 
         var request = URLRequest(url: url)
-        if isBearerToken(apiKey) {
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        if isBearerToken(cleanKey) {
+            request.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
         }
 
-        guard let (data, _) = try? await session.data(for: request),
+        guard let data = await fetchData(request, label: "TMDB search"),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = json["results"] as? [[String: Any]] else {
             return nil
@@ -134,10 +226,10 @@ nonisolated struct MetadataService {
         let mediaType = (picked["media_type"] as? String) ?? "movie"
         let displayTitle = (picked["title"] as? String) ?? (picked["name"] as? String) ?? title
         let dateStr = (picked["release_date"] as? String) ?? (picked["first_air_date"] as? String) ?? ""
-        let vote = (picked["vote_average"] as? Double).map { ($0 * 10).rounded() / 10 }
+        let vote = (picked["vote_average"] as? Double).flatMap { $0 > 0 ? ($0 * 10).rounded() / 10 : nil }
         let overview = (picked["overview"] as? String)
-        let poster = (picked["poster_path"] as? String).map { "https://image.tmdb.org/t/p/w780\($0)" }
-        let backdrop = (picked["backdrop_path"] as? String).map { "https://image.tmdb.org/t/p/w1280\($0)" }
+        let poster = tmdbImageURL(path: picked["poster_path"] as? String, size: "w780")
+        let backdrop = tmdbImageURL(path: picked["backdrop_path"] as? String, size: "w1920")
 
         return MetadataMatch(
             tmdbID: id,
@@ -159,20 +251,30 @@ nonisolated struct MetadataService {
             URLQueryItem(name: "term", value: title),
             URLQueryItem(name: "country", value: "HK"),
             URLQueryItem(name: "media", value: "movie"),
-            URLQueryItem(name: "limit", value: "5")
+            URLQueryItem(name: "limit", value: "8")
         ]
         guard let url = components?.url,
-              let (data, _) = try? await session.data(from: url),
+              let data = await fetchData(URLRequest(url: url), label: "iTunes catalog search"),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = json["results"] as? [[String: Any]],
               !results.isEmpty else {
             return nil
         }
 
-        let match = results.first { dict in
+        // Validate title similarity so fuzzy description/cast hits on iTunes
+        // never overwrite a real movie/TV show with an unrelated poster.
+        let targetNorm = normalizeSimilarity(title)
+        let titleMatched = results.filter { dict in
+            let cand = normalizeSimilarity((dict["trackName"] as? String) ?? (dict["collectionName"] as? String) ?? "")
+            guard !cand.isEmpty, !targetNorm.isEmpty else { return false }
+            return cand == targetNorm || cand.contains(targetNorm) || targetNorm.contains(cand)
+        }
+        guard !titleMatched.isEmpty else { return nil }
+
+        let match = titleMatched.first { dict in
             guard let year, let release = dict["releaseDate"] as? String else { return true }
             return release.hasPrefix("\(year)")
-        } ?? results.first
+        } ?? titleMatched.first
 
         guard let item = match else { return nil }
         let artRaw = (item["artworkUrl100"] as? String) ?? ""
@@ -195,12 +297,39 @@ nonisolated struct MetadataService {
         )
     }
 
-    private func normalizedTMDBBase(proxyURL: String) -> String {
-        let trimmed = proxyURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if trimmed.isEmpty {
-            return "https://api.themoviedb.org/3"
+    private func normalizeSimilarity(_ text: String) -> String {
+        let kept = text.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        return String(String.UnicodeScalarView(kept))
+    }
+
+    private func tmdbImageURL(path: String?, size: String) -> String? {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        let normalized = raw.hasPrefix("/") ? raw : "/\(raw)"
+        return "https://image.tmdb.org/t/p/\(size)\(normalized)"
+    }
+
+    private func normalizedAPIKey(_ raw: String) -> String {
+        var key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.lowercased().hasPrefix("bearer ") {
+            key = String(key.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return trimmed.hasSuffix("/3") ? trimmed : "\(trimmed)/3"
+        return key
+    }
+
+    private func tmdbURLComponents(proxyURL: String, endpointPath: String) -> URLComponents? {
+        var trimmed = proxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            trimmed = "https://api.themoviedb.org/3"
+        } else if !trimmed.lowercased().hasPrefix("http://") && !trimmed.lowercased().hasPrefix("https://") {
+            trimmed = "https://\(trimmed)"
+        }
+        guard var comps = URLComponents(string: trimmed) else { return nil }
+        var path = comps.path
+        while path.hasSuffix("/") { path.removeLast() }
+        if !path.hasSuffix("/3") { path += "/3" }
+        comps.path = path + endpointPath
+        return comps
     }
 
     private func isBearerToken(_ key: String) -> Bool {

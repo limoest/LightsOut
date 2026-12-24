@@ -22,6 +22,7 @@ struct EndpointEditorSheet: View {
     let onSave: (CustomEndpointConfig, String, String, String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
 
     @State private var name: String = ""
     @State private var baseURL: String = ""
@@ -31,6 +32,34 @@ struct EndpointEditorSheet: View {
     @State private var appSecret: String = ""
     @State private var showAdvanced: Bool = false
     @State private var selectedPresetID: String?
+    @State private var sheetWidth: CGFloat = Self.initialSheetWidth()
+
+    private static func initialSheetWidth() -> CGFloat {
+        let host = NSApp.keyWindow?.sheetParent ?? NSApp.mainWindow ?? NSApp.keyWindow
+        return max(320, min(480, (host?.frame.width ?? 1024) - 64))
+    }
+
+    /// True for a remote http:// address (not localhost / LAN): API keys
+    /// would travel in plaintext. Warning only — saving stays allowed.
+    private var showInsecureHTTPWarning: Bool {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "http",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        if host == "localhost" || host == "::1" || host.hasSuffix(".local") {
+            return false
+        }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4 {
+            if parts[0] == 127 || parts[0] == 10 { return false }
+            if parts[0] == 192 && parts[1] == 168 { return false }
+            if parts[0] == 172 && (16...31).contains(parts[1]) { return false }
+            if parts[0] == 169 && parts[1] == 254 { return false }
+        }
+        return true
+    }
 
     private var presets: [EndpointPreset] {
         switch category {
@@ -143,7 +172,7 @@ struct EndpointEditorSheet: View {
                                 HStack(spacing: 8) {
                                     Image(systemName: isSelected ? "checkmark.circle.fill" : "plus.circle")
                                         .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(isSelected ? LightsOutTheme.accent : .secondary)
+                                        .foregroundStyle(isSelected ? LightsOutTheme.accentText(for: scheme) : .secondary)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(preset.title)
                                             .font(.system(size: 12.5, weight: .semibold))
@@ -157,6 +186,9 @@ struct EndpointEditorSheet: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .help("填入\(preset.title)预设")
+                            .accessibilityLabel("填入\(preset.title)预设")
+                            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
 
                             if let url = URL(string: preset.applyURL) {
                                 Link(destination: url) {
@@ -166,7 +198,7 @@ struct EndpointEditorSheet: View {
                                         Image(systemName: "arrow.up.right")
                                             .font(.system(size: 9.5, weight: .bold))
                                     }
-                                    .foregroundStyle(LightsOutTheme.accent)
+                                    .foregroundStyle(LightsOutTheme.accentText(for: scheme))
                                     .padding(.horizontal, 8)
                                     .frame(height: 22)
                                     .background(LightsOutTheme.accent.opacity(0.12), in: .capsule)
@@ -221,6 +253,14 @@ struct EndpointEditorSheet: View {
                         }
                     }
                     .buttonStyle(.bordered)
+                    .help("从剪贴板粘贴接口地址")
+                    .accessibilityLabel("粘贴接口地址")
+                }
+
+                if showInsecureHTTPWarning {
+                    Label("该地址为 http 明文传输，密钥可能被窃听。仍可保存，建议改用 https。", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
                 }
 
                 TextField("名称", text: $name, prompt: Text("例如：主线路"))
@@ -241,6 +281,9 @@ struct EndpointEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollDisabled(true)
+            .scrollContentBackground(.hidden)
+            .fixedSize(horizontal: false, vertical: true)
 
             HStack {
                 Spacer()
@@ -268,7 +311,7 @@ struct EndpointEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: sheetWidth)
         .onAppear {
             if let existing {
                 name = existing.name
